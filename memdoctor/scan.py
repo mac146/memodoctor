@@ -38,11 +38,32 @@ def _is_id(seg: str) -> bool:
     return digits >= 4 and digits >= len(seg) // 2
 
 
+# Known layouts of agent-memory libraries: first key segment -> library.
+# Their middle segments are free-form ids (thread ids, namespaces), so the
+# generic id rules cannot collapse them; group by prefix instead.
+# LangGraph Redis (langgraph-checkpoint-redis 0.6.0), verified 2026-12-05.
+KNOWN_PREFIXES = {
+    "checkpoint": "langgraph", "checkpoint_write": "langgraph",
+    "checkpoint_latest": "langgraph", "checkpoint_blob": "langgraph",
+    "write_keys_zset": "langgraph", "store": "langgraph", "store_vectors": "langgraph",
+}
+# Keys that hold full chat history again in every snapshot, by design:
+# repeated text there is not waste, so skip it in the duplicate count.
+HISTORY_PREFIXES = {"checkpoint", "checkpoint_write", "checkpoint_blob"}
+
+
+def _prefix(key: str) -> str:
+    return re.split(r"[:/|]", key, maxsplit=1)[0]
+
+
 def family_of(key: str) -> str:
     """Collapse ids so keys of the same kind group together.
 
     user:u42001:memory:9f1c...  ->  user:*:memory:*
     """
+    pre = _prefix(key)
+    if pre in KNOWN_PREFIXES and pre != key:
+        return pre + ":*"
     parts = re.split(r"([:/|])", key)
     fam = "".join("*" if p not in (":", "/", "|") and _is_id(p) else p for p in parts)
     # Keep families short so a deep key does not create its own family.
@@ -58,6 +79,7 @@ class Memory:
     text: str
     ref: str             # where inside the key the text came from
     verdict: detect.Verdict
+    copies: int = 1      # same text flagged in this many keys (shown once)
 
 
 @dataclass
@@ -88,6 +110,7 @@ class Report:
     duplicate_entries: int
     duplicate_bytes: int
     notes: list[str]
+    libraries: list[str] = field(default_factory=list)
 
 
 def _redact(url: str) -> str:
@@ -129,6 +152,28 @@ def _texts_from_value(s: str, ref: str):
         yield ref, s
 
 
+def _epoch_seconds(v: float) -> float:
+    """Epoch number in s, ms, us or ns -> seconds (LangGraph uses microseconds)."""
+    for limit, div in ((1e17, 1e9), (1e14, 1e6), (1e11, 1e3)):
+        if v > limit:
+            return v / div
+    return v
+
+
+def _owner(k: str, pre: str, first) -> str:
+    """Who a memory belongs to, for duplicate counting."""
+    if pre == "store" and first:
+        # LangGraph store keys are store:<ulid>; the namespace is inside.
+        try:
+            ns = json.loads(first).get("prefix")
+            if isinstance(ns, str):
+                return "store|" + ns
+        except (ValueError, AttributeError):
+            pass
+    # Default: the key minus its last part.
+    return re.split(r"[:/|][^:/|]*$", k)[0]
+
+
 def _age_from_json(s: str) -> float | None:
     """Seconds since a created_at-style field, if the value has one."""
     try:
@@ -143,7 +188,7 @@ def _age_from_json(s: str) -> float | None:
             continue
         try:
             if isinstance(v, (int, float)):
-                ts = v / 1000 if v > 1e12 else v
+                ts = _epoch_seconds(v)
             else:
                 ts = datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
             return max(0.0, time.time() - ts)
@@ -223,7 +268,8 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
         notes.append("CONFIG GET is not allowed here (common on managed Redis); eviction settings not checked.")
 
     families: dict[str, Family] = {}
-    flagged: list[Memory] = []
+    flagged: dict[str, Memory] = {}   # normalized text -> first hit
+    libraries: set[str] = set()
     # text hash -> {key: bytes}; one entry per key, so a list repeating
     # itself is not counted as many duplicates.
     dupes: dict[str, dict[str, int]] = defaultdict(dict)
@@ -279,6 +325,9 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
 
         for key, ktype, size, pttl in rows:
             k = key.decode("utf-8", errors="replace")
+            pre = _prefix(k)
+            if pre in KNOWN_PREFIXES:
+                libraries.add(KNOWN_PREFIXES[pre])
             fam = families.setdefault(family_of(k), Family(family_of(k)))
             fam.keys += 1
             fam.bytes += size
@@ -299,16 +348,22 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
             if texts:
                 fam.with_text += 1
             for ref, text in texts:
-                if len(text) >= 12:
+                if len(text) >= 12 and pre not in HISTORY_PREFIXES:
                     # Same text for different users is normal; only count
-                    # repeats within one owner (the key minus its last part).
-                    owner = re.split(r"[:/|][^:/|]*$", k)[0]
+                    # repeats within one owner.
+                    owner = _owner(k, pre, first)
                     h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                     dupes[h][k] = len(text.encode())
                 v = detect.check(text)
                 if v.flagged:
-                    # Never copy a secret into our own report.
-                    flagged.append(Memory(k, detect.mask_secrets(text), ref, v))
+                    # One row per distinct text: chat history repeats it in
+                    # every snapshot. Never copy a secret into our report.
+                    n = _normal(text)
+                    if n in flagged:
+                        if flagged[n].key != k:
+                            flagged[n].copies += 1
+                    else:
+                        flagged[n] = Memory(k, detect.mask_secrets(text), ref, v)
 
     for fam in families.values():
         fam.biggest = sorted(fam.biggest, reverse=True)[:5]
@@ -317,6 +372,9 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
     dup_entries = sum(len(g) - 1 for g in groups)
     dup_bytes = sum(sum(sorted(g.values())[1:]) for g in groups)
 
+    if libraries & {"langgraph"}:
+        notes.append("LangGraph Redis layout found: checkpoint keys keep full chat history "
+                     "in every snapshot by design, so they are left out of the duplicate count.")
     if truncated:
         notes.append(f"stopped after {max_keys:,} keys (raise --max-keys to scan more).")
 
@@ -325,7 +383,7 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
         seconds=time.time() - t0, used_memory=info.get("used_memory"),
         maxmemory=maxmemory, eviction_policy=policy, stale_days=stale_days,
         families=sorted(families.values(), key=lambda f: f.bytes, reverse=True),
-        flagged=sorted(flagged, key=lambda m: m.verdict.score, reverse=True),
+        flagged=sorted(flagged.values(), key=lambda m: m.verdict.score, reverse=True),
         duplicate_groups=len(groups), duplicate_entries=dup_entries,
-        duplicate_bytes=dup_bytes, notes=notes,
+        duplicate_bytes=dup_bytes, notes=notes, libraries=sorted(libraries),
     )

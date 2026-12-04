@@ -89,7 +89,8 @@ On this demo data (about 3,200–3,500 keys; the number varies because some demo
 ## Limits
 
 - **Pattern rules, not understanding.** A clever attacker can phrase a planted memory so no rule matches, and honest text can sometimes match. Review each flag before acting on it.
-- **Tested only on invented data.** Key layouts of real memory libraries (LangGraph Redis checkpointer, Redis Agent Memory Server, Mem0) have not been verified yet.
+- **Tested only on invented data**, not on real production memory.
+- **Memory libraries:** the LangGraph Redis layout (`langgraph-checkpoint-redis` 0.6.0: checkpointer and store) was checked by writing data with the real library and scanning it. Redis Agent Memory Server and Mem0 have not been checked yet.
 - **English only** for the text rules.
 - Reads are capped per key, so very large values are only partly checked.
 

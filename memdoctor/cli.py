@@ -94,7 +94,8 @@ def render(rep: Report, console: Console) -> None:
         ft.add_column("why", overflow="fold", max_width=38)
         for m in rep.flagged[:15]:
             why = "\n".join(f"[red]{c}[/]: {w}" for _, c, w in m.verdict.hits)
-            ft.add_row(escape(m.key) + (f"\n[dim]{escape(m.ref)}[/]" if m.ref else ""),
+            also = f"\n[yellow]same text in {m.copies - 1} more key(s)[/]" if m.copies > 1 else ""
+            ft.add_row(escape(m.key) + (f"\n[dim]{escape(m.ref)}[/]" if m.ref else "") + also,
                        Text(_snippet(m.text)), why)
         console.print(ft)
         if len(rep.flagged) > 15:
