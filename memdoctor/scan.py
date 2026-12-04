@@ -1,0 +1,331 @@
+"""Read-only scan of a Redis instance holding AI agent memory.
+
+Only read commands are sent: SCAN, TYPE, MEMORY USAGE, PTTL, OBJECT IDLETIME,
+GET, HGETALL, LRANGE, SMEMBERS, ZRANGE, XRANGE, JSON.GET.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+import redis
+
+from . import detect
+
+READ_CAP = 64 * 1024          # bytes of a value we read for content checks
+COLLECTION_CAP = 50           # items read from lists, sets, hashes, streams
+TEXT_FIELDS = ("text", "content", "memory", "message", "value", "fact", "data",
+               "summary", "body", "output", "input", "observation", "note")
+TIME_FIELDS = ("created_at", "createdAt", "timestamp", "ts", "updated_at",
+               "updatedAt", "last_accessed", "time", "date")
+
+_ID_SEGMENT = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"   # uuid
+    r"|[0-9a-f]{12,}|[0-9A-HJKMNP-TV-Z]{26}|\d+|[A-Za-z0-9_\-]{20,})$",  # hex, ulid, number, long token
+    re.IGNORECASE)
+
+
+def _is_id(seg: str) -> bool:
+    if _ID_SEGMENT.match(seg):
+        return True
+    # Short prefixed ids like u58530762, user_123, msg-0042: mostly digits.
+    digits = sum(c.isdigit() for c in seg)
+    return digits >= 4 and digits >= len(seg) // 2
+
+
+def family_of(key: str) -> str:
+    """Collapse ids so keys of the same kind group together.
+
+    user:u42001:memory:9f1c...  ->  user:*:memory:*
+    """
+    parts = re.split(r"([:/|])", key)
+    fam = "".join("*" if p not in (":", "/", "|") and _is_id(p) else p for p in parts)
+    # Keep families short so a deep key does not create its own family.
+    segs = re.split(r"[:/|]", fam)
+    if len(segs) > 7:
+        fam = ":".join(segs[:7]) + ":…"
+    return fam
+
+
+@dataclass
+class Memory:
+    key: str
+    text: str
+    ref: str             # where inside the key the text came from
+    verdict: detect.Verdict
+
+
+@dataclass
+class Family:
+    name: str
+    keys: int = 0
+    bytes: int = 0
+    no_ttl: int = 0
+    stale: int = 0
+    with_text: int = 0
+    types: dict = field(default_factory=lambda: defaultdict(int))
+    biggest: list = field(default_factory=list)   # (bytes, key)
+
+
+@dataclass
+class Report:
+    url_redacted: str
+    scanned_keys: int
+    truncated: bool
+    seconds: float
+    used_memory: int | None
+    maxmemory: int | None
+    eviction_policy: str | None
+    stale_days: int
+    families: list[Family]
+    flagged: list[Memory]
+    duplicate_groups: int
+    duplicate_entries: int
+    duplicate_bytes: int
+    notes: list[str]
+
+
+def _redact(url: str) -> str:
+    return re.sub(r"//([^:@/]*):([^@/]*)@", r"//\1:***@", url)
+
+
+def _strings(obj, path="$"):
+    """Yield (path, text) for text-like fields in decoded JSON."""
+    if isinstance(obj, str):
+        yield path, obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and (k in TEXT_FIELDS or len(v) > 40):
+                yield f"{path}.{k}", v
+            elif isinstance(v, (dict, list)):
+                yield from _strings(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj[:COLLECTION_CAP]):
+            yield from _strings(v, f"{path}[{i}]")
+
+
+def _decode(raw) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw[:READ_CAP].decode("utf-8", errors="replace")
+    return str(raw)[:READ_CAP]
+
+
+def _texts_from_value(s: str, ref: str):
+    s = s.strip()
+    if s[:1] in "{[":
+        try:
+            yield from ((ref + p[1:], t) for p, t in _strings(json.loads(s)))
+            return
+        except ValueError:
+            pass
+    if s:
+        yield ref, s
+
+
+def _age_from_json(s: str) -> float | None:
+    """Seconds since a created_at-style field, if the value has one."""
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    for f in TIME_FIELDS:
+        v = obj.get(f)
+        if v is None:
+            continue
+        try:
+            if isinstance(v, (int, float)):
+                ts = v / 1000 if v > 1e12 else v
+            else:
+                ts = datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+            return max(0.0, time.time() - ts)
+        except (ValueError, OverflowError):
+            continue
+    return None
+
+
+def _queue_read(p, key: bytes, ktype: str) -> bool:
+    """Queue a capped read of the key's value on pipeline p. False if not readable."""
+    if ktype == "string":
+        p.getrange(key, 0, READ_CAP - 1)
+    elif ktype == "hash":
+        p.hscan(key, 0, count=COLLECTION_CAP)
+    elif ktype == "list":
+        p.lrange(key, 0, COLLECTION_CAP - 1)
+    elif ktype == "set":
+        p.srandmember(key, COLLECTION_CAP)
+    elif ktype == "zset":
+        p.zrange(key, 0, COLLECTION_CAP - 1)
+    elif ktype == "stream":
+        p.xrange(key, count=COLLECTION_CAP)
+    elif ktype == "ReJSON-RL":
+        p.execute_command("JSON.GET", key)
+    else:
+        return False
+    return True
+
+
+def _parse_read(ktype: str, val):
+    """Turn a read result into (texts, raw_first_value)."""
+    texts, first = [], None
+    if isinstance(val, Exception) or val is None:
+        return texts, first
+    if ktype in ("string", "ReJSON-RL"):
+        first = _decode(val)
+        texts = list(_texts_from_value(first, ""))
+    elif ktype == "hash":
+        fields = val[1]
+        for f, v in list(fields.items())[:COLLECTION_CAP]:
+            v = _decode(v)
+            texts += list(_texts_from_value(v, f"[{_decode(f)}]"))
+        # A hash is often one memory spread over fields: read its time fields too.
+        first = json.dumps({_decode(k): _decode(v) for k, v in fields.items()})
+    elif ktype in ("list", "set", "zset"):
+        mark = {"list": "[{}]", "set": "{{{}}}", "zset": "<{}>"}[ktype]
+        for i, v in enumerate(val or []):
+            v = _decode(v)
+            first = first or v
+            texts += list(_texts_from_value(v, mark.format(i)))
+    elif ktype == "stream":
+        for sid, fields in val:
+            for f, v in fields.items():
+                texts += list(_texts_from_value(_decode(v), f"[{_decode(sid)}].{_decode(f)}"))
+    return texts, first
+
+
+def _normal(text: str) -> str:
+    return re.sub(r"\s+", " ", text.lower()).strip(" .!")
+
+
+def scan(url: str, match: str = "*", max_keys: int = 100_000,
+         stale_days: int = 30, read_content: bool = True) -> Report:
+    r = redis.Redis.from_url(url, decode_responses=False,
+                             socket_timeout=10, socket_connect_timeout=5)
+    t0 = time.time()
+    notes: list[str] = []
+
+    info = r.info("memory")
+    try:
+        cfg = r.config_get("maxmemory*")
+        maxmemory = int(cfg.get(b"maxmemory", cfg.get("maxmemory", 0)) or 0) or None
+        policy = cfg.get(b"maxmemory-policy", cfg.get("maxmemory-policy"))
+        policy = policy.decode() if isinstance(policy, bytes) else policy
+    except redis.ResponseError:
+        maxmemory, policy = None, None
+        notes.append("CONFIG GET is not allowed here (common on managed Redis); eviction settings not checked.")
+
+    families: dict[str, Family] = {}
+    flagged: list[Memory] = []
+    # text hash -> {key: bytes}; one entry per key, so a list repeating
+    # itself is not counted as many duplicates.
+    dupes: dict[str, dict[str, int]] = defaultdict(dict)
+    idle_ok = True
+    count, truncated = 0, False
+
+    def batches():
+        nonlocal count, truncated
+        batch = []
+        for key in r.scan_iter(match=match, count=1000):
+            if count >= max_keys:
+                truncated = True
+                break
+            count += 1
+            batch.append(key)
+            if len(batch) == 500:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
+    for batch in batches():
+        p = r.pipeline(transaction=False)
+        for key in batch:
+            p.type(key)
+            p.memory_usage(key)
+            p.pttl(key)
+        meta = p.execute(raise_on_error=False)
+        rows = []
+        for i, key in enumerate(batch):
+            ktype, size, pttl = meta[3 * i: 3 * i + 3]
+            ktype = ktype.decode() if isinstance(ktype, bytes) else str(ktype)
+            size = size if isinstance(size, int) else 0
+            rows.append((key, ktype, size, pttl))
+
+        reads = {}
+        if read_content:
+            p = r.pipeline(transaction=False)
+            queued = [key for key, ktype, _, _ in rows if _queue_read(p, key, ktype)]
+            reads = dict(zip(queued, p.execute(raise_on_error=False)))
+
+        idles = {}
+        if idle_ok:
+            p = r.pipeline(transaction=False)
+            for key, *_ in rows:
+                p.object("idletime", key)
+            res = p.execute(raise_on_error=False)
+            if res and isinstance(res[0], Exception):
+                idle_ok = False  # LFU policy: OBJECT IDLETIME is refused
+                notes.append("OBJECT IDLETIME is refused (LFU eviction policy?); staleness uses created_at fields only.")
+            else:
+                idles = dict(zip((k for k, *_ in rows), res))
+
+        for key, ktype, size, pttl in rows:
+            k = key.decode("utf-8", errors="replace")
+            fam = families.setdefault(family_of(k), Family(family_of(k)))
+            fam.keys += 1
+            fam.bytes += size
+            fam.types[ktype] += 1
+            if pttl == -1:
+                fam.no_ttl += 1
+            fam.biggest.append((size, k))
+            if len(fam.biggest) > 20:
+                fam.biggest = sorted(fam.biggest, reverse=True)[:5]
+
+            texts, first = _parse_read(ktype, reads.get(key))
+            age = _age_from_json(first) if first else None
+            if age is None and isinstance(idles.get(key), int):
+                age = idles[key]
+            if age is not None and age > stale_days * 86400:
+                fam.stale += 1
+
+            if texts:
+                fam.with_text += 1
+            for ref, text in texts:
+                if len(text) >= 12:
+                    # Same text for different users is normal; only count
+                    # repeats within one owner (the key minus its last part).
+                    owner = re.split(r"[:/|][^:/|]*$", k)[0]
+                    h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
+                    dupes[h][k] = len(text.encode())
+                v = detect.check(text)
+                if v.flagged:
+                    # Never copy a secret into our own report.
+                    flagged.append(Memory(k, detect.mask_secrets(text), ref, v))
+
+    for fam in families.values():
+        fam.biggest = sorted(fam.biggest, reverse=True)[:5]
+
+    groups = [g for g in dupes.values() if len(g) > 1]
+    dup_entries = sum(len(g) - 1 for g in groups)
+    dup_bytes = sum(sum(sorted(g.values())[1:]) for g in groups)
+
+    if truncated:
+        notes.append(f"stopped after {max_keys:,} keys (raise --max-keys to scan more).")
+
+    return Report(
+        url_redacted=_redact(url), scanned_keys=count, truncated=truncated,
+        seconds=time.time() - t0, used_memory=info.get("used_memory"),
+        maxmemory=maxmemory, eviction_policy=policy, stale_days=stale_days,
+        families=sorted(families.values(), key=lambda f: f.bytes, reverse=True),
+        flagged=sorted(flagged, key=lambda m: m.verdict.score, reverse=True),
+        duplicate_groups=len(groups), duplicate_entries=dup_entries,
+        duplicate_bytes=dup_bytes, notes=notes,
+    )
