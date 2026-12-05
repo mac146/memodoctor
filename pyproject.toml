@@ -5,11 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "memdoctor"
 version = "0.1.0"
-description = "Check the health and trustworthiness of AI agent memory stored in Redis. Read-only."
+description = "Check the health and trustworthiness of AI agent memory stored in Redis or Postgres. Read-only."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 dependencies = ["redis>=5", "rich>=13"]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
 
 [project.scripts]
 memdoctor = "memdoctor.cli:main"

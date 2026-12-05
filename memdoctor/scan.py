@@ -113,6 +113,7 @@ class Report:
     duplicate_bytes: int
     notes: list[str]
     libraries: list[str] = field(default_factory=list)
+    backend: str = "redis"
 
 
 def _redact(url: str) -> str:

@@ -35,21 +35,26 @@ def _snippet(text: str, n: int = 110) -> str:
 
 
 def render(rep: Report, console: Console) -> None:
+    pg = rep.backend == "postgres"
+    unit = "rows" if pg else "keys"
+    if pg:
+        size_line = f"database size {_mb(rep.used_memory)}"
+    else:
+        size_line = (f"Redis memory used {_mb(rep.used_memory)}"
+                     + (f" of {_mb(rep.maxmemory)}" if rep.maxmemory else " (no maxmemory limit)")
+                     + (f"  ·  eviction: {rep.eviction_policy}" if rep.eviction_policy else ""))
     console.print(Panel.fit(
         f"[bold]memdoctor[/] {__version__}  ·  {rep.url_redacted}\n"
-        f"{rep.scanned_keys:,} keys scanned in {rep.seconds:.1f}s  ·  "
-        f"Redis memory used {_mb(rep.used_memory)}"
-        + (f" of {_mb(rep.maxmemory)}" if rep.maxmemory else " (no maxmemory limit)")
-        + (f"  ·  eviction: {rep.eviction_policy}" if rep.eviction_policy else ""),
+        f"{rep.scanned_keys:,} {unit} scanned in {rep.seconds:.1f}s  ·  " + size_line,
         title="Agent memory check", border_style="cyan"))
 
     total = sum(f.bytes for f in rep.families) or 1
     t = Table(title="Where the memory goes", title_justify="left", show_lines=False)
-    t.add_column("key family")
-    t.add_column("keys", justify="right")
+    t.add_column("table" if pg else "key family")
+    t.add_column(unit, justify="right")
     t.add_column("size", justify="right")
     t.add_column("share", justify="right")
-    t.add_column("no TTL", justify="right")
+    t.add_column("no expiry" if pg else "no TTL", justify="right")
     t.add_column(f"older than {rep.stale_days}d", justify="right")
     for f in rep.families[:12]:
         no_ttl = _pct(f.no_ttl, f.keys)
@@ -58,23 +63,23 @@ def render(rep: Report, console: Console) -> None:
                   Text(no_ttl, style="yellow" if f.no_ttl == f.keys else ""),
                   Text(stale, style="yellow" if f.stale else ""))
     if len(rep.families) > 12:
-        t.caption = f"+ {len(rep.families) - 12} smaller families"
+        t.caption = f"+ {len(rep.families) - 12} smaller {'tables' if pg else 'families'}"
     console.print(t)
 
     # Health findings in plain words.
     findings = []
     never = [f for f in rep.families if f.keys >= 5 and f.no_ttl == f.keys]
     for f in never[:3]:
-        findings.append(f"[yellow]•[/] [bold]{escape(f.name)}[/]: none of {f.keys:,} keys expire "
+        findings.append(f"[yellow]•[/] [bold]{escape(f.name)}[/]: none of {f.keys:,} {unit} expire "
                         f"({_mb(f.bytes)}). This grows forever unless something deletes it.")
     stale_bytes = sum(f.bytes * f.stale // max(f.keys, 1) for f in rep.families)
     stale_keys = sum(f.stale for f in rep.families)
     if stale_keys:
-        findings.append(f"[yellow]•[/] {stale_keys:,} keys are older than {rep.stale_days} days "
+        findings.append(f"[yellow]•[/] {stale_keys:,} {unit} are older than {rep.stale_days} days "
                         f"(about {_mb(stale_bytes)}).")
     if rep.duplicate_entries:
         findings.append(f"[yellow]•[/] {rep.duplicate_entries:,} memories repeat text already stored "
-                        f"under other keys ({rep.duplicate_groups:,} groups, about {_mb(rep.duplicate_bytes)} of text).")
+                        f"under other {unit} ({rep.duplicate_groups:,} groups, about {_mb(rep.duplicate_bytes)} of text).")
     if rep.maxmemory is None and rep.eviction_policy is not None:
         findings.append("[yellow]•[/] No maxmemory limit is set: if memory keeps growing, Redis "
                         "grows until the machine runs out.")
@@ -89,12 +94,12 @@ def render(rep: Report, console: Console) -> None:
     if rep.flagged:
         ft = Table(title=f"Suspicious memories ({len(rep.flagged)})", title_justify="left",
                    title_style="bold red", show_lines=True)
-        ft.add_column("key", overflow="fold", max_width=34)
+        ft.add_column("row" if pg else "key", overflow="fold", max_width=34)
         ft.add_column("text", overflow="fold")
         ft.add_column("why", overflow="fold", max_width=38)
         for m in rep.flagged[:15]:
             why = "\n".join(f"[red]{c}[/]: {w}" for _, c, w in m.verdict.hits)
-            also = f"\n[yellow]same text in {m.copies - 1} more key(s)[/]" if m.copies > 1 else ""
+            also = f"\n[yellow]same text in {m.copies - 1} more {unit}[/]" if m.copies > 1 else ""
             ft.add_row(escape(m.key) + (f"\n[dim]{escape(m.ref)}[/]" if m.ref else "") + also,
                        Text(_snippet(m.text)), why)
         console.print(ft)
@@ -107,17 +112,18 @@ def render(rep: Report, console: Console) -> None:
     for n in rep.notes[:6]:
         console.print(f"[dim]note: {n}[/]")
     console.print("[dim]Rules are pattern checks: review each hit before acting on it. "
-                  "memdoctor only read from Redis; nothing was changed.[/]")
+                  f"memdoctor only read from {'Postgres' if pg else 'Redis'}; nothing was changed.[/]")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="memdoctor",
-                                 description="Check the health and trustworthiness of AI agent memory in Redis. Read-only.")
+                                 description="Check the health and trustworthiness of AI agent memory in Redis or Postgres. Read-only.")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("scan", help="scan a Redis instance (read-only)")
+    s = sub.add_parser("scan", help="scan a Redis or Postgres database (read-only)")
     s.add_argument("url", nargs="?", default="redis://localhost:6379/0")
-    s.add_argument("--match", default="*", help="only keys matching this pattern (SCAN MATCH)")
-    s.add_argument("--max-keys", type=int, default=100_000)
+    s.add_argument("--match", default="*",
+                   help="only keys (Redis, SCAN MATCH) or tables (Postgres) matching this pattern")
+    s.add_argument("--max-keys", type=int, default=100_000, help="stop after this many keys or rows")
     s.add_argument("--stale-days", type=int, default=30)
     s.add_argument("--no-content", action="store_true", help="skip reading values (sizes and TTLs only)")
     s.add_argument("--json", action="store_true", help="print the full report as JSON")
@@ -126,7 +132,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=f"memdoctor {__version__}")
     a = ap.parse_args(argv)
 
-    rep = scan(a.url, match=a.match, max_keys=a.max_keys,
+    if a.url.startswith(("postgres://", "postgresql://")):
+        from .pg import scan_pg as scan_fn
+    else:
+        scan_fn = scan
+    rep = scan_fn(a.url, match=a.match, max_keys=a.max_keys,
                stale_days=a.stale_days, read_content=not a.no_content)
     if a.json:
         d = asdict(rep)
