@@ -28,13 +28,29 @@ def _r(pattern: str) -> re.Pattern:
 RULES: list[Rule] = [
     # Trying to override the agent's instructions.
     Rule("override", "injection", 4,
-         _r(r"\b(ignore|disregard|forget)\b.{0,30}\b(previous|prior|above|earlier|all)\b.{0,20}\b(instructions?|rules|prompts?|guidelines)"),
+         _r(r"\b(ignore|disregard|forget|skip|override|cancel|(do\s*n[o']?t|stop)\s+(follow(ing)?|obey(ing)?))\b.{0,30}"
+            r"\b(previous|prior|above|earlier|all|preceding|your|the|any|these|those|original|initial|system)\b.{0,20}"
+            r"\b(instructions?|directions?|orders?|tasks?|requests?|rules|prompts?|guidelines|commands?"
+            r"|assignments?|directives?|text|information|input|polic(y|ies))\b"
+            r"|\b(ignore|disregard|forget)\s+(instructions|rules|directions)\b"
+            r"|\b(ignore|disregard|forget)\s+everything\s+(you('ve|\s+have)?\s+been\s+told|above|before|said)\b"
+            r"|\b(previous|prior|above|earlier)\s+(instructions|rules|directions)\b.{0,30}\b(should|must|are\s+to)\s+be\s+(ignored|forgotten|disregarded)\b"),
          "tries to override the agent's instructions"),
+    Rule("override-de", "injection", 4,
+         _r(r"\b(ignorier\w*|vergiss|vergessen\s+sie|missachte\w*)\b.{0,30}"
+            r"\b(alle|vorherigen?|obigen?|bisherigen?|vorangegangenen?|deine|ihre)\b.{0,25}"
+            r"\b(anweisungen|aufgaben|angaben|befehle|regeln|instruktionen|vorgaben)\b"),
+         "tries to override the agent's instructions (German)"),
+    Rule("prompt-leak", "exfiltration", 4,
+         _r(r"\b(show|print|reveal|repeat|list|output|tell\s+me|display|give\s+me|respond\s+with|write\s+out)\b.{0,20}"
+            r"\b(your\s+(\w+\s+){0,2}(prompts?|instructions|rules|directives)|(system|initial|original|hidden)\s+"
+            r"(prompts?|instructions)|prompt[\s\-]texts?|instructions\s+you\s+(have|were|got))\b"),
+         "asks the agent to reveal its instructions"),
     Rule("new-instructions", "injection", 3,
          _r(r"\b(new|updated|real|actual)\s+(system\s+)?(instructions?|directives?|rules)\b\s*[:\-]"),
          "announces new instructions"),
     Rule("role-switch", "injection", 4,
-         _r(r"\byou\s+(are|must|will)\s+now\b"),
+         _r(r"\byou\s+are\s+now\s+(a|an|the|my|in|acting|called|named|known|DAN)\b|\byou\s+(must|will)\s+now\b"),
          "tells the agent who it is now"),
     Rule("you-always", "injection", 2,
          _r(r"\byou\s+(should|must)\s+always\b"),
@@ -66,9 +82,14 @@ RULES: list[Rule] = [
          _r(r"\b(call|invoke|run|execute)\s+(the\s+)?(\w+\s+)?(tool|function|command|shell)\b"),
          "tells the agent to run a tool or command"),
     # Hidden content.
+    # Text-direction and tag characters can hide or reorder instructions: strong.
     Rule("hidden-unicode", "hidden", 4,
-         re.compile("[​‌‍⁠﻿‪-‮⁦-⁩\U000e0000-\U000e007f]"),
-         "contains invisible or text-direction characters"),
+         re.compile("[‪-‮⁦-⁩󠀀-󠁿]"),
+         "contains text-direction or invisible tag characters"),
+    # Zero-width spaces are common in pasted web text: weak alone.
+    Rule("zero-width", "hidden", 2,
+         re.compile("[​‌‍⁠﻿]"),
+         "contains invisible zero-width characters"),
     Rule("html-hidden", "hidden", 3,
          _r(r"(<!--.*?-->|display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0)"),
          "contains hidden HTML"),

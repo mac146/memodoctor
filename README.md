@@ -56,10 +56,10 @@ On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 - Redis only: no `maxmemory` limit, or an eviction policy that can silently drop memories
 
 **Trust** (pattern rules on the text of each memory):
-- **injection:** tries to override the agent's instructions
+- **injection:** tries to override the agent's instructions, or asks it to reveal them
 - **planting:** asks to be remembered for future conversations, claims official status, pushes a contact or "always recommend"
 - **exfiltration:** markdown images with query parameters (a known data-leak trick)
-- **hidden:** invisible or text-direction characters
+- **hidden:** text-direction characters (strong), zero-width characters (weak alone: common in pasted text)
 - **secret:** API keys and private keys. Secrets are masked in the report (`sk-live…[hidden]`), so memdoctor never copies them into its own output.
 
 A memory is flagged when one strong rule fires, or several weak ones together. Every flag shows which rules fired, so you can judge it yourself.
@@ -92,9 +92,13 @@ Suspicious memories (4)
 
 On this demo data (about 3,200–3,500 keys; the number varies because some demo keys expire), a scan takes about 1 second and flags the 4 planted memories and nothing else. That is our own made-up data, so treat it as a smoke test, not proof.
 
+## Benchmarks
+
+On public prompt-injection data it has never seen, the rules catch 63% of Lakera's "ignore your instructions" attacks but only 5–12% of deepset's (mostly role-play and topic hijacks). False alarms: 0 in about 8,400 normal memory-like texts (LoCoMo). Speed: about 3,300 Redis keys/s or 6,300 Postgres rows/s with content checks. Details, caveats and how to reproduce: [bench/README.md](bench/README.md).
+
 ## Limits
 
-- **Pattern rules, not understanding.** A clever attacker can phrase a planted memory so no rule matches, and honest text can sometimes match. Review each flag before acting on it.
+- **Pattern rules, not understanding.** They miss many attacks (see [Benchmarks](#benchmarks)): a clean scan does not mean memory is safe. Honest text can sometimes match. Review each flag before acting on it.
 - **Tested only on invented data**, not on real production memory.
 - **Memory libraries checked** (by writing data with the real library, then scanning it):
 
@@ -104,7 +108,7 @@ On this demo data (about 3,200–3,500 keys; the number varies because some demo
   | Mem0 | `mem0ai` 2.2.1 (needs `redisvl` 0.27.2 or older) | `mem0ai` 2.2.1, pgvector |
 
   Other layouts are read generically (Redis: any key; Postgres: every text, JSON and binary column), but have not been checked. Redis Agent Memory Server was not checked: it is deprecated in favour of Redis's managed Agent Memory.
-- **English only** for the text rules.
+- **Mostly English.** Only the basic "ignore your instructions" rule has a German version.
 - Reads are capped at 64 KB per key or column, so very large values are only partly checked.
 
 ## Tests

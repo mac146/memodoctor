@@ -5,6 +5,7 @@ GET, HGETALL, LRANGE, SMEMBERS, ZRANGE, XRANGE, JSON.GET.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -32,11 +33,18 @@ _ID_SEGMENT = re.compile(
     re.IGNORECASE)
 
 
+_NOT_DIGIT = re.compile(r"\D")
+_BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f�]")
+
+
+@functools.lru_cache(maxsize=65536)
 def _is_id(seg: str) -> bool:
+    if seg.isalpha():
+        return False
     if _ID_SEGMENT.match(seg):
         return True
     # Short prefixed ids like u58530762, user_123, msg-0042: mostly digits.
-    digits = sum(c.isdigit() for c in seg)
+    digits = len(_NOT_DIGIT.sub("", seg))
     return digits >= 4 and digits >= len(seg) // 2
 
 
@@ -150,8 +158,9 @@ _HASH_OR_UUID = re.compile(
 
 def _looks_binary(s: str) -> bool:
     """Raw bytes decoded as text (e.g. vector embeddings): not a memory."""
-    bad = sum(1 for c in s if c == "�" or (ord(c) < 32 and c not in "\t\n\r"))
-    return bad > max(2, len(s) // 10)
+    if s.isprintable():
+        return False
+    return len(_BAD_CHARS.findall(s)) > max(2, len(s) // 10)
 
 
 def _texts_from_value(s: str, ref: str):
@@ -357,7 +366,10 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
             pre = _prefix(k)
             if pre in KNOWN_PREFIXES:
                 libraries.add(KNOWN_PREFIXES[pre])
-            fam = families.setdefault(family_of(k), Family(family_of(k)))
+            fname = family_of(k)
+            fam = families.get(fname)
+            if fam is None:
+                fam = families[fname] = Family(fname)
             fam.keys += 1
             fam.bytes += size
             fam.types[ktype] += 1
@@ -376,11 +388,11 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
 
             if texts:
                 fam.with_text += 1
+            # Same text for different users is normal; only count repeats
+            # within one owner (worked out once per key).
+            owner = _owner(k, pre, first) if texts and pre not in HISTORY_PREFIXES else ""
             for ref, text in texts:
                 if len(text) >= 12 and pre not in HISTORY_PREFIXES:
-                    # Same text for different users is normal; only count
-                    # repeats within one owner.
-                    owner = _owner(k, pre, first)
                     h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                     dupes[h][k] = len(text.encode())
                 v = detect.check(text)
