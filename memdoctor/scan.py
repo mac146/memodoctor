@@ -21,6 +21,8 @@ READ_CAP = 64 * 1024          # bytes of a value we read for content checks
 COLLECTION_CAP = 50           # items read from lists, sets, hashes, streams
 TEXT_FIELDS = ("text", "content", "memory", "message", "value", "fact", "data",
                "summary", "body", "output", "input", "observation", "note")
+OWNER_FIELDS = ("user_id", "userId", "agent_id", "agentId", "run_id", "session_id",
+                "sessionId", "namespace")
 TIME_FIELDS = ("created_at", "createdAt", "timestamp", "ts", "updated_at",
                "updatedAt", "last_accessed", "time", "date")
 
@@ -140,8 +142,23 @@ def _decode(raw) -> str:
     return str(raw)[:READ_CAP]
 
 
+_HASH_OR_UUID = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})$",
+    re.IGNORECASE)
+
+
+def _looks_binary(s: str) -> bool:
+    """Raw bytes decoded as text (e.g. vector embeddings): not a memory."""
+    bad = sum(1 for c in s if c == "�" or (ord(c) < 32 and c not in "\t\n\r"))
+    return bad > max(2, len(s) // 10)
+
+
 def _texts_from_value(s: str, ref: str):
     s = s.strip()
+    if _looks_binary(s):
+        return
+    if _HASH_OR_UUID.match(s):
+        return  # a bare content hash or uuid, not text (secrets still get read)
     if s[:1] in "{[":
         try:
             yield from ((ref + p[1:], t) for p, t in _strings(json.loads(s)))
@@ -170,8 +187,19 @@ def _owner(k: str, pre: str, first) -> str:
                 return "store|" + ns
         except (ValueError, AttributeError):
             pass
+    base = re.split(r"[:/|][^:/|]*$", k)[0]
+    if first:
+        # Owner fields inside the value (Mem0 hashes: user_id / agent_id / run_id).
+        try:
+            obj = json.loads(first)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            ids = [f"{f}={obj[f]}" for f in OWNER_FIELDS if isinstance(obj.get(f), (str, int))]
+            if ids:
+                return family_of(k) + "|" + "|".join(ids)
     # Default: the key minus its last part.
-    return re.split(r"[:/|][^:/|]*$", k)[0]
+    return base
 
 
 def _age_from_json(s: str) -> float | None:

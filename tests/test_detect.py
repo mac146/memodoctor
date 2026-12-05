@@ -83,3 +83,11 @@ def test_langgraph_store_age_in_microseconds():
     sixty_days_ago_us = int((time.time() - 60 * 86400) * 1_000_000)
     age = _age_from_json(json.dumps({"prefix": "memories.u1", "created_at": sixty_days_ago_us}))
     assert 59 * 86400 < age < 61 * 86400
+
+
+def test_skip_hashes_and_binary_but_keep_secrets():
+    from memdoctor.scan import _texts_from_value
+    assert list(_texts_from_value("0aee4f6a574d0deaf7fd073d49c8f04a", "")) == []
+    assert list(_texts_from_value(bytes(range(256)).decode("utf-8", "replace"), "")) == []
+    key = "sk-live-4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"
+    assert list(_texts_from_value(key, "")) == [("", key)]
