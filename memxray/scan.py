@@ -101,7 +101,7 @@ class Family:
     no_ttl: int = 0
     stale: int = 0
     with_text: int = 0
-    types: dict = field(default_factory=lambda: defaultdict(int))
+    types: dict = field(default_factory=dict)  # plain dict: asdict() fails on defaultdict before Python 3.12
     biggest: list = field(default_factory=list)   # (bytes, key)
 
 
@@ -424,7 +424,7 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
                 fam = families[fname] = Family(fname)
             fam.keys += 1
             fam.bytes += size
-            fam.types[ktype] += 1
+            fam.types[ktype] = fam.types.get(ktype, 0) + 1
             if pttl == -1:
                 fam.no_ttl += 1
             fam.biggest.append((size, k))
