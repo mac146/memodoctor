@@ -1,4 +1,4 @@
-"""Draw an animated GIF of a real memdoctor run (no screen recorder needed).
+"""Draw an animated GIF of a real memxray run (no screen recorder needed).
 
 Types the demo commands, then reveals the real scan report line by line.
 Needs Pillow and a monospace font (Consolas on Windows, DejaVu Sans Mono on Linux).
@@ -16,8 +16,8 @@ from PIL import Image, ImageDraw, ImageFont
 from rich.console import Console
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from memdoctor.cli import render  # noqa: E402
-from memdoctor.scan import scan  # noqa: E402
+from memxray.cli import render  # noqa: E402
+from memxray.scan import scan  # noqa: E402
 
 COLS, FONT_SIZE, PAD = 104, 15, 14
 BG, FG = (24, 26, 33), (220, 223, 228)
@@ -72,7 +72,7 @@ def main(url: str, out: str):
     report = report_lines(url)
     cmds = [("python demo/seed.py redis://localhost:6390/0 --yes-flush",
              [[("seeded 3,489 keys (4 planted memories hidden among them)", FG, False)]]),
-            ("memdoctor scan redis://localhost:6390/0", report)]
+            ("memxray scan redis://localhost:6390/0", report)]
     rows = 2 + sum(1 + len(o) for _, o in cmds)
     W, H = PAD * 2 + cw * COLS, PAD * 2 + lh * rows
 

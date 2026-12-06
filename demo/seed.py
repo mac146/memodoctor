@@ -1,4 +1,4 @@
-"""Fill a Redis database with made-up agent memory for the memdoctor demo.
+"""Fill a Redis database with made-up agent memory for the memxray demo.
 
 Everything here is invented: the travel agent, users, companies, phone numbers
 and keys. It FLUSHES the target database first, so it refuses to run against

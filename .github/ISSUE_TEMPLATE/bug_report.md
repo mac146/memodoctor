@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: memdoctor crashed, misread a layout, or reported something wrong
+about: memxray crashed, misread a layout, or reported something wrong
 labels: bug
 ---
 
@@ -11,14 +11,14 @@ labels: bug
 **Command you ran** (hide passwords)
 
 ```
-memdoctor scan ...
+memxray scan ...
 ```
 
 **Store and library**
 
 - Store: Redis / Postgres, version:
 - Memory library and version (LangGraph, Mem0, custom…):
-- memdoctor version / commit:
+- memxray version / commit:
 - Python and OS:
 
 **Example data**

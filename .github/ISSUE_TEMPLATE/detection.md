@@ -1,6 +1,6 @@
 ---
 name: Missed attack or false alarm
-about: A planted memory memdoctor didn't flag, or a normal memory it flagged
+about: A planted memory memxray didn't flag, or a normal memory it flagged
 labels: detection
 ---
 
@@ -14,7 +14,7 @@ labels: detection
 ```
 ```
 
-**What memdoctor reported** (rules that fired, or nothing)
+**What memxray reported** (rules that fired, or nothing)
 
 **Why you think it's wrong**
 

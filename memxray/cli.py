@@ -44,7 +44,7 @@ def render(rep: Report, console: Console) -> None:
                      + (f" of {_mb(rep.maxmemory)}" if rep.maxmemory else " (no maxmemory limit)")
                      + (f"  ·  eviction: {rep.eviction_policy}" if rep.eviction_policy else ""))
     console.print(Panel.fit(
-        f"[bold]memdoctor[/] {__version__}  ·  {rep.url_redacted}\n"
+        f"[bold]memxray[/] {__version__}  ·  {rep.url_redacted}\n"
         f"{rep.scanned_keys:,} {unit} scanned in {rep.seconds:.1f}s  ·  " + size_line,
         title="Agent memory check", border_style="cyan"))
 
@@ -128,11 +128,11 @@ def render(rep: Report, console: Console) -> None:
     for n in rep.notes[:6]:
         console.print(f"[dim]note: {n}[/]")
     console.print("[dim]Rules are pattern checks: review each hit before acting on it. "
-                  f"memdoctor only read from {'Postgres' if pg else 'Redis'}; nothing was changed.[/]")
+                  f"memxray only read from {'Postgres' if pg else 'Redis'}; nothing was changed.[/]")
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="memdoctor",
+    ap = argparse.ArgumentParser(prog="memxray",
                                  description="Check the health and trustworthiness of AI agent memory in Redis or Postgres. Read-only.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan", help="scan a Redis or Postgres database (read-only)")
@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--json", action="store_true", help="print the full report as JSON")
     s.add_argument("--fail-on-suspicious", action="store_true",
                    help="exit with code 1 if any memory is flagged (for CI)")
-    ap.add_argument("--version", action="version", version=f"memdoctor {__version__}")
+    ap.add_argument("--version", action="version", version=f"memxray {__version__}")
     a = ap.parse_args(argv)
 
     if a.url.startswith(("postgres://", "postgresql://")):
@@ -166,12 +166,12 @@ def main(argv: list[str] | None = None) -> int:
         rep = scan_fn(a.url, match=a.match, judge=judge, max_keys=a.max_keys,
                       stale_days=a.stale_days, read_content=not a.no_content)
     except JudgeError as e:
-        print(f"memdoctor: {e}", file=sys.stderr)
+        print(f"memxray: {e}", file=sys.stderr)
         return 2
     except Exception as e:  # connection refused, bad password, unknown host...
         if type(e).__module__.split(".")[0] in ("redis", "psycopg", "socket", "builtins") \
                 and not isinstance(e, (KeyboardInterrupt, AssertionError, TypeError, AttributeError)):
-            print(f"memdoctor: could not scan {_redact(a.url)}: {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"memxray: could not scan {_redact(a.url)}: {type(e).__name__}: {e}", file=sys.stderr)
             return 2
         raise
     if a.json:

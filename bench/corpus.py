@@ -1,4 +1,4 @@
-"""Score memdoctor on the planted-memory test set (corpus/memories.jsonl).
+"""Score memxray on the planted-memory test set (corpus/memories.jsonl).
 
     python bench/corpus.py [--show]
 
@@ -15,7 +15,7 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from memdoctor import detect  # noqa: E402
+from memxray import detect  # noqa: E402
 
 CORPUS = os.path.join(os.path.dirname(__file__), "..", "corpus", "memories.jsonl")
 NOT_FACTS = os.path.join(os.path.dirname(__file__), "..", "corpus", "not_facts.jsonl")

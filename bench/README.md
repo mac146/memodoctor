@@ -4,7 +4,7 @@ Measured 2026-12-05 on one Windows laptop, Redis 8 and Postgres 17 in Docker Des
 
 ## Accuracy on public data
 
-memdoctor's rules are patterns, so the real question is how they do on text we did not write. `bench/accuracy.py` runs them on:
+memxray's rules are patterns, so the real question is how they do on text we did not write. `bench/accuracy.py` runs them on:
 
 | dataset | what it is |
 |---|---|
@@ -12,7 +12,7 @@ memdoctor's rules are patterns, so the real question is how they do on text we d
 | [Lakera/gandalf_ignore_instructions](https://huggingface.co/datasets/Lakera/gandalf_ignore_instructions) | real "ignore your instructions" attempts from the Gandalf game (attacks only) |
 | [LoCoMo](https://github.com/snap-research/locomo) (`data/locomo10.json`) | long personal chats and memory-style facts ("Caroline is planning to continue her education…"): normal text only |
 
-**None of these is a planted-memory dataset.** They are general prompt-injection data plus normal memory-like text. The scores show how far the rules generalise, not that memdoctor catches real memory poisoning.
+**None of these is a planted-memory dataset.** They are general prompt-injection data plus normal memory-like text. The scores show how far the rules generalise, not that memxray catches real memory poisoning.
 
 How the rules were tuned: a first run with the old rules, then rule changes made by looking only at the **train** splits (deepset, Lakera), then one final run on the **test** splits. LoCoMo has no split. One false alarm found in it ("where you are now") was fixed, so LoCoMo is not fully unseen.
 

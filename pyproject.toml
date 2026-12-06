@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "memdoctor"
+name = "memxray"
 version = "0.1.0"
 description = "Check the health and trustworthiness of AI agent memory stored in Redis or Postgres. Read-only."
 readme = "README.md"
@@ -30,12 +30,12 @@ dependencies = ["redis[hiredis]>=5", "rich>=13"]
 postgres = ["psycopg[binary]>=3.1"]
 
 [project.urls]
-Homepage = "https://github.com/mac146/memodoctor"
-Issues = "https://github.com/mac146/memodoctor/issues"
-Changelog = "https://github.com/mac146/memodoctor/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/mac146/memxray"
+Issues = "https://github.com/mac146/memxray/issues"
+Changelog = "https://github.com/mac146/memxray/blob/main/CHANGELOG.md"
 
 [project.scripts]
-memdoctor = "memdoctor.cli:main"
+memxray = "memxray.cli:main"
 
 [tool.setuptools]
-packages = ["memdoctor"]
+packages = ["memxray"]

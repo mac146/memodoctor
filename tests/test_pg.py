@@ -1,5 +1,5 @@
 """Postgres helpers: no database needed."""
-from memdoctor.pg import _blob_texts, _leaf
+from memxray.pg import _blob_texts, _leaf
 
 # A real LangGraph checkpoint_blobs value (langgraph-checkpoint-postgres 3.2.1,
 # planted demo message), copied from our test database.

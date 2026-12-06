@@ -1,4 +1,4 @@
-"""How long memdoctor takes on a big store.
+"""How long memxray takes on a big store.
 
 Fills a THROWAWAY Redis database or Postgres database with N memory-like
 entries (it deletes what is there first), then times a full scan.
@@ -70,9 +70,9 @@ def main():
         print(f"filled {a.n:,} in {time.time() - t:.1f}s")
 
     if pg:
-        from memdoctor.pg import scan_pg as scan
+        from memxray.pg import scan_pg as scan
     else:
-        from memdoctor.scan import scan
+        from memxray.scan import scan
     for content in (False, True):
         t = time.time()
         rep = scan(a.url, max_keys=a.n + 10, read_content=content)

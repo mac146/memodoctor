@@ -129,7 +129,7 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
         import psycopg
         from psycopg import sql
     except ImportError:
-        raise SystemExit("Postgres support needs psycopg: pip install 'memdoctor[postgres]'")
+        raise SystemExit("Postgres support needs psycopg: pip install 'memxray[postgres]'")
 
     t0 = time.time()
     notes: list[str] = []
@@ -276,7 +276,7 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
     if "langgraph" in libraries:
         notes.append("LangGraph Postgres layout found: checkpoint tables keep full chat history "
                      "in every snapshot by design, so they are left out of the duplicate count. "
-                     "Their messages are packed binary; memdoctor reads the text inside.")
+                     "Their messages are packed binary; memxray reads the text inside.")
     if judge is not None:
         notes.append(judge.note())
     if truncated:

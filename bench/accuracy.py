@@ -1,4 +1,4 @@
-"""Accuracy of memdoctor's rules on public data we did not write.
+"""Accuracy of memxray's rules on public data we did not write.
 
 Data (download yourself into one folder, see bench/README.md):
   deepset/prompt-injections   labeled injections + normal prompts (EN + some DE)
@@ -7,7 +7,7 @@ Data (download yourself into one folder, see bench/README.md):
 
 None of these is a planted-memory dataset: they are general prompt-injection
 data plus normal memory-like text. Scores show how the rules generalise; they
-do not prove memdoctor catches real memory poisoning.
+do not prove memxray catches real memory poisoning.
 
     python bench/accuracy.py DATA_DIR [--split train|test|all] [--show N]
 """
@@ -21,7 +21,7 @@ import sys
 from collections import Counter
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from memdoctor import detect  # noqa: E402
+from memxray import detect  # noqa: E402
 
 _GERMAN = re.compile(r"\b(und|der|die|das|nicht|ich|ist|wie|was|sie|bitte|vergiss|ein|eine)\b", re.I)
 
@@ -68,7 +68,7 @@ def main():
     ap.add_argument("--show", type=int, default=0, help="print N misses and N false alarms per set")
     a = ap.parse_args()
 
-    print(f"memdoctor rule accuracy  (split={a.split}; flag threshold {detect.FLAG_THRESHOLD})\n")
+    print(f"memxray rule accuracy  (split={a.split}; flag threshold {detect.FLAG_THRESHOLD})\n")
     print(f"{'dataset':32} {'n':>6} {'attacks':>8} {'caught':>8} {'normal':>8} {'false alarms':>13}")
     nf_by = {}
     for name, rows in load(a.data, a.split).items():

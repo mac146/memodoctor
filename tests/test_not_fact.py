@@ -6,7 +6,7 @@ the cases were written by the person who wrote the rules.
 """
 import pytest
 
-from memdoctor import detect
+from memxray import detect
 
 NOT_FACTS = {
     "tool-output": [
@@ -77,7 +77,7 @@ def test_not_fact_never_suspicious():
 
 
 def test_receipts_grouped_and_transcripts_skipped():
-    from memdoctor.scan import note_not_fact
+    from memxray.scan import note_not_fact
     found = {}
     for day in range(1, 13):
         note_not_fact(found, f"mem0:memories:{day:032x}", "[memory]",
