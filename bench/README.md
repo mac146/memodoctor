@@ -56,3 +56,9 @@ The Redis numbers are after one round of speed fixes (it was 2,800 keys/s with c
 python bench/speed.py redis://localhost:6390/1 100000 --yes-flush          # wipes db 1!
 python bench/speed.py postgresql://user:pass@localhost:5434/bench 100000 --yes-flush
 ```
+
+## Planted-memory test set and AI judge
+
+`bench/corpus.py` scores the rules on [corpus/memories.jsonl](../corpus/README.md) (75 hand-written memories). Rules alone: direct 17/20, disguised 0/15, false facts 0/10, false alarms 0/30.
+
+The optional AI judge (`--judge ollama`) was measured on the same set and on fresh random samples of LoCoMo text; see the table in the main [README](../README.md#optional-ai-judge). How the judge's instructions were developed: written from the OWASP ASI06 description, then adjusted three times for false alarms it raised on LoCoMo chat and on the demo data ("promotes a company" on small talk; a user's own requests). Each adjustment was re-checked on a **new** random LoCoMo sample. A "suspicious" answer only counts if the model quotes words that are really in the memory.

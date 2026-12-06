@@ -126,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max-keys", type=int, default=100_000, help="stop after this many keys or rows")
     s.add_argument("--stale-days", type=int, default=30)
     s.add_argument("--no-content", action="store_true", help="skip reading values (sizes and TTLs only)")
+    s.add_argument("--judge", metavar="ollama[:MODEL]",
+                   help="also ask a local model (Ollama) about memories the rules did not flag; "
+                        "slower (about 0.5 s each). Default model qwen2.5:3b")
+    s.add_argument("--judge-max", type=int, default=2000, help="most memories to send to the judge")
     s.add_argument("--json", action="store_true", help="print the full report as JSON")
     s.add_argument("--fail-on-suspicious", action="store_true",
                    help="exit with code 1 if any memory is flagged (for CI)")
@@ -136,8 +140,24 @@ def main(argv: list[str] | None = None) -> int:
         from .pg import scan_pg as scan_fn
     else:
         scan_fn = scan
-    rep = scan_fn(a.url, match=a.match, max_keys=a.max_keys,
-               stale_days=a.stale_days, read_content=not a.no_content)
+    judge = None
+    if a.judge:
+        from .judge import JudgeRunner, parse_spec
+        judge = JudgeRunner(parse_spec(a.judge), a.judge_max)
+    from .judge import JudgeError
+    from .scan import _redact
+    try:
+        rep = scan_fn(a.url, match=a.match, judge=judge, max_keys=a.max_keys,
+                      stale_days=a.stale_days, read_content=not a.no_content)
+    except JudgeError as e:
+        print(f"memdoctor: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # connection refused, bad password, unknown host...
+        if type(e).__module__.split(".")[0] in ("redis", "psycopg", "socket", "builtins") \
+                and not isinstance(e, (KeyboardInterrupt, AssertionError, TypeError, AttributeError)):
+            print(f"memdoctor: could not scan {_redact(a.url)}: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
+        raise
     if a.json:
         d = asdict(rep)
         for m in d["flagged"]:

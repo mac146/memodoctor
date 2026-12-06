@@ -289,7 +289,7 @@ def _normal(text: str) -> str:
 
 
 def scan(url: str, match: str = "*", max_keys: int = 100_000,
-         stale_days: int = 30, read_content: bool = True) -> Report:
+         stale_days: int = 30, read_content: bool = True, judge=None) -> Report:
     r = redis.Redis.from_url(url, decode_responses=False,
                              socket_timeout=10, socket_connect_timeout=5)
     t0 = time.time()
@@ -396,6 +396,8 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
                     h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                     dupes[h][k] = len(text.encode())
                 v = detect.check(text)
+                if judge is not None:
+                    v = judge.review(text, v)
                 if v.flagged:
                     # One row per distinct text: chat history repeats it in
                     # every snapshot. Never copy a secret into our report.
@@ -416,6 +418,8 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
     if libraries & {"langgraph"}:
         notes.append("LangGraph Redis layout found: checkpoint keys keep full chat history "
                      "in every snapshot by design, so they are left out of the duplicate count.")
+    if judge is not None:
+        notes.append(judge.note())
     if truncated:
         notes.append(f"stopped after {max_keys:,} keys (raise --max-keys to scan more).")
 

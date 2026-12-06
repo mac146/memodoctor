@@ -124,7 +124,7 @@ def _age(v) -> float | None:
 
 
 def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
-            stale_days: int = 30, read_content: bool = True) -> Report:
+            stale_days: int = 30, read_content: bool = True, judge=None) -> Report:
     try:
         import psycopg
         from psycopg import sql
@@ -257,6 +257,8 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                             h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                             dupes[h][rowkey] = len(text.encode())
                         v = detect.check(text)
+                        if judge is not None:
+                            v = judge.review(text, v)
                         if v.flagged:
                             n = _normal(text)
                             if n in flagged:
@@ -272,6 +274,8 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
         notes.append("LangGraph Postgres layout found: checkpoint tables keep full chat history "
                      "in every snapshot by design, so they are left out of the duplicate count. "
                      "Their messages are packed binary; memdoctor reads the text inside.")
+    if judge is not None:
+        notes.append(judge.note())
     if truncated:
         notes.append(f"stopped after {max_keys:,} rows (raise --max-keys to scan more).")
 
