@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,10 +9,30 @@ description = "Check the health and trustworthiness of AI agent memory stored in
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Mayank" }]
+keywords = ["ai-agents", "agent-memory", "llm-security", "prompt-injection", "memory-poisoning",
+            "redis", "postgres", "langgraph", "mem0", "observability"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Database",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = ["redis[hiredis]>=5", "rich>=13"]
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.1"]
+
+[project.urls]
+Homepage = "https://github.com/mac146/memodoctor"
+Issues = "https://github.com/mac146/memodoctor/issues"
+Changelog = "https://github.com/mac146/memodoctor/blob/main/CHANGELOG.md"
 
 [project.scripts]
 memdoctor = "memdoctor.cli:main"
