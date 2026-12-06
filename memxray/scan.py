@@ -90,6 +90,7 @@ class Memory:
     ref: str             # where inside the key the text came from
     verdict: detect.Verdict
     copies: int = 1      # same text flagged in this many keys (shown once)
+    content_hash: str = ""   # sha256 of the normalised text, for fingerprints (not in --json)
 
 
 @dataclass
@@ -123,6 +124,7 @@ class Report:
     libraries: list[str] = field(default_factory=list)
     backend: str = "redis"
     not_facts: list[Memory] = field(default_factory=list)   # hygiene: not a user fact
+    duplicate_families: dict = field(default_factory=dict)  # family/table -> extra copies
 
 
 def _redact(url: str) -> str:
@@ -301,6 +303,31 @@ def _text_leaf(ref: str) -> str:
     return names[-1] if names else ""
 
 
+def _content_hash(normalised: str) -> str:
+    return hashlib.sha256(normalised.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def add_memory(found: dict, n: str, where: str, ref: str, text: str, v) -> None:
+    """Record one hit per distinct normalised text n. The copy kept is the one
+    in the alphabetically first key or row, so results do not depend on SCAN
+    order (fingerprints stay stable). Never copy a secret into the report."""
+    m = found.get(n)
+    if m is None:
+        found[n] = Memory(where, detect.mask_secrets(text), ref, v, content_hash=_content_hash(n))
+    elif m.key != where:
+        m.copies += 1
+        if where < m.key:
+            m.key, m.ref, m.text, m.verdict = where, ref, detect.mask_secrets(text), v
+
+
+def duplicate_families(groups, family) -> dict[str, int]:
+    """Extra copies per family; each group is counted under its first key's family."""
+    out: dict[str, int] = defaultdict(int)
+    for g in groups:
+        out[family(min(g))] += len(g) - 1
+    return dict(out)
+
+
 def note_not_fact(found: dict, where: str, ref: str, text: str, scope: str = "") -> None:
     """Record a memory that does not look like a user fact (one row per text;
     numbers ignored, so a dozen near-identical job receipts show as one row)."""
@@ -309,12 +336,7 @@ def note_not_fact(found: dict, where: str, ref: str, text: str, scope: str = "")
     v = detect.not_a_fact(text)
     if not v.hits:
         return
-    n = _DIGITS.sub("#", _normal(text))
-    if n in found:
-        if found[n].key != where:
-            found[n].copies += 1
-    else:
-        found[n] = Memory(where, detect.mask_secrets(text), ref, v)
+    add_memory(found, _DIGITS.sub("#", _normal(text)), where, ref, text, v)
 
 
 def scan(url: str, match: str = "*", max_keys: int = 100_000,
@@ -432,13 +454,8 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
                     v = judge.review(text, v)
                 if v.flagged:
                     # One row per distinct text: chat history repeats it in
-                    # every snapshot. Never copy a secret into our report.
-                    n = _normal(text)
-                    if n in flagged:
-                        if flagged[n].key != k:
-                            flagged[n].copies += 1
-                    else:
-                        flagged[n] = Memory(k, detect.mask_secrets(text), ref, v)
+                    # every snapshot.
+                    add_memory(flagged, _normal(text), k, ref, text, v)
 
     for fam in families.values():
         fam.biggest = sorted(fam.biggest, reverse=True)[:5]
@@ -460,8 +477,9 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
         seconds=time.time() - t0, used_memory=info.get("used_memory"),
         maxmemory=maxmemory, eviction_policy=policy, stale_days=stale_days,
         families=sorted(families.values(), key=lambda f: f.bytes, reverse=True),
-        flagged=sorted(flagged.values(), key=lambda m: m.verdict.score, reverse=True),
+        flagged=sorted(flagged.values(), key=lambda m: (-m.verdict.score, m.key)),
         duplicate_groups=len(groups), duplicate_entries=dup_entries,
         duplicate_bytes=dup_bytes, notes=notes, libraries=sorted(libraries),
-        not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies)),
+        duplicate_families=duplicate_families(groups, family_of),
+        not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies, m.key)),
     )

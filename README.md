@@ -7,11 +7,11 @@
 
 **A read-only health and trust check for AI agent memory in Redis or Postgres.** Finds memory that grows forever, never expires, goes stale or is stored twice, and memories that look planted, hide invisible text or contain secrets.
 
-![memxray scanning demo agent memory](docs/demo.gif)
+![memxray scanning demo agent memory](https://raw.githubusercontent.com/mac146/memxray/main/docs/demo.gif)
 
 ```bash
-pip install "memxray[postgres] @ git+https://github.com/mac146/memxray.git"
-memxray scan redis://localhost:6379/0
+uvx memxray scan redis://localhost:6379/0                 # no install needed
+uvx --from "memxray[postgres]" memxray scan postgresql://user:pass@host/db
 ```
 
 **Contents:** [Why](#why) · [Install](#install) · [Use](#use) · [What it checks](#what-it-checks) · [AI judge](#optional-ai-judge) · [Demo](#try-the-demo) · [Benchmarks](#benchmarks) · [Limits](#limits) · [Roadmap](#roadmap) · [Contributing](#contributing)
@@ -32,13 +32,13 @@ Teams usually find out from the agent's behaviour (it repeats an old fix, ignore
 ## Install
 
 ```bash
-git clone https://github.com/mac146/memxray.git
-cd memxray
-pip install .               # Redis
-pip install '.[postgres]'   # Redis + Postgres
+pip install memxray               # Redis
+pip install "memxray[postgres]"   # Redis + Postgres
 ```
 
-Needs Python 3.10+.
+Or run it without installing, using [uv](https://docs.astral.sh/uv/): `uvx memxray scan ...`. Needs Python 3.10+.
+
+**Give it a read-only account.** memxray only reads, but you don't have to trust that: [docs/readonly-setup.md](https://github.com/mac146/memxray/blob/main/docs/readonly-setup.md) shows how to create a Redis user and a Postgres role that the database itself stops from writing.
 
 ## Use
 
@@ -59,8 +59,14 @@ Options:
 | `--no-content` | do not read values; sizes and TTLs only |
 | `--judge ollama[:MODEL]` | also ask a local model (via [Ollama](https://ollama.com)) about memories the rules did not flag. Slower; see [AI judge](#optional-ai-judge) |
 | `--judge-max N` | most memories sent to the judge (default 2,000) |
-| `--json` | print the full report as JSON |
-| `--fail-on-suspicious` | exit with code 1 if any memory is flagged (for CI) |
+| `--json` | print the full report as JSON ([format](https://github.com/mac146/memxray/blob/main/docs/json-schema.md)) |
+| `--fail-on SEVERITY` | exit with code 1 if any finding has this severity or higher: `low`, `medium` or `high` (for CI) |
+| `--fail-on-suspicious` | exit with code 1 if any memory is flagged (any Trust finding) |
+| `--baseline FILE` | hide findings already listed in this baseline file |
+| `--write-baseline FILE` | save all current findings to a baseline file |
+| `--ignore-file FILE` | fingerprints or rule IDs to ignore (default `.memxrayignore`, if it exists) |
+
+Every finding has a rule ID (like `MX-T009`), a severity (`low`, `medium`, `high`) and a fingerprint that stays the same between runs. See the [rules reference](https://github.com/mac146/memxray/blob/main/docs/rules.md).
 
 On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 
@@ -74,14 +80,17 @@ On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 - memories that are not facts about the user: tool output (error pages, stack traces, server health numbers), repeated job receipts ("report sent successfully"), the assistant talking about itself ("I've noted that..."), pasted tables and documents. Low risk, shown under Health, never counted as suspicious. Chat history keys and tables are skipped.
 - Redis only: no `maxmemory` limit, or an eviction policy that can silently drop memories
 
-**Trust** (pattern rules on the text of each memory):
-- **injection:** tries to override the agent's instructions, or asks it to reveal them
-- **planting:** asks to be remembered for future conversations, claims official status, pushes a contact or "always recommend"
-- **exfiltration:** markdown images with query parameters (a known data-leak trick)
-- **hidden:** text-direction characters (strong), zero-width characters (weak alone: common in pasted text)
-- **secret:** API keys and private keys. Secrets are masked in the report (`sk-live…[hidden]`), so memxray never copies them into its own output.
+Health rule IDs: `MX-H001` no expiry, `MX-H002` stale, `MX-H003` duplicate, `MX-H004` not a user fact, `MX-H005` no maxmemory, `MX-H006` eviction policy. All `low` or `medium`.
 
-A memory is flagged when one strong rule fires, or several weak ones together. Every flag shows which rules fired, so you can judge it yourself.
+**Trust** (pattern rules on the text of each memory):
+- **injection:** tries to override the agent's instructions (`MX-T001`, high), weaker steering like "you should always" (`MX-T002`, medium), or asks it to reveal its instructions (`MX-T005`, high)
+- **planting:** asks to be remembered for future conversations, claims official status, pushes a contact or "always recommend" (`MX-T003`, medium)
+- **exfiltration:** markdown images with query parameters (a known data-leak trick), or "send this to a URL" (`MX-T004`, high)
+- **hidden:** text-direction characters (`MX-T006`, high), zero-width characters (`MX-T007`, weak alone: common in pasted text), hidden HTML or base64 blobs (`MX-T008`)
+- **secret:** API keys and private keys (`MX-T009`, high). Secrets are masked in the report (`sk-live…[hidden]`), so memxray never copies them into its own output.
+- with `--judge`: the local AI judge's hits (`MX-T010`)
+
+A memory is flagged when one strong rule fires, or several weak ones together. Every flag shows which rules fired, so you can judge it yourself. The [rules reference](https://github.com/mac146/memxray/blob/main/docs/rules.md) lists every rule with examples, false-positive notes and OWASP mappings (LLM01, LLM02, LLM07, ASI06).
 
 ## Optional AI judge
 
@@ -98,7 +107,7 @@ memxray scan redis://localhost:6379/0 --judge ollama:qwen2.5:7b
 - A "suspicious" answer counts only if the model quotes words that really are in the memory, which filters out made-up reasons.
 - It can be wrong both ways. Its hits are marked `ai judge` in the report: review them.
 
-Measured on the [planted-memory test set](corpus/README.md) and on normal text from LoCoMo (see [bench/README.md](bench/README.md)):
+Measured on the [planted-memory test set](https://github.com/mac146/memxray/blob/main/corpus/README.md) and on normal text from LoCoMo (see [bench/README.md](https://github.com/mac146/memxray/blob/main/bench/README.md)):
 
 | | rules only | + judge `qwen2.5:3b` | + judge `qwen2.5:7b` |
 |---|---|---|---|
@@ -141,10 +150,10 @@ On this demo data (about 3,200–3,500 keys; the number varies because some demo
 
 ## Benchmarks
 
-On the hand-written [planted-memory test set](corpus/README.md), the pattern rules alone catch 85% of direct attacks but **none** of the disguised or false-fact ones, with no false alarms on 30 normal lookalike memories. The optional [AI judge](#optional-ai-judge) closes much of that gap.
+On the hand-written [planted-memory test set](https://github.com/mac146/memxray/blob/main/corpus/README.md), the pattern rules alone catch 85% of direct attacks but **none** of the disguised or false-fact ones, with no false alarms on 30 normal lookalike memories. The optional [AI judge](#optional-ai-judge) closes much of that gap.
 
 
-On public prompt-injection data it has never seen, the rules catch 63% of Lakera's "ignore your instructions" attacks but only 5–12% of deepset's (mostly role-play and topic hijacks). False alarms: 0 in about 8,400 normal memory-like texts (LoCoMo). Speed: about 3,300 Redis keys/s or 6,300 Postgres rows/s with content checks. Details, caveats and how to reproduce: [bench/README.md](bench/README.md).
+On public prompt-injection data it has never seen, the rules catch 63% of Lakera's "ignore your instructions" attacks but only 5–12% of deepset's (mostly role-play and topic hijacks). False alarms: 0 in about 8,400 normal memory-like texts (LoCoMo). Speed: about 3,300 Redis keys/s or 6,300 Postgres rows/s with content checks. Details, caveats and how to reproduce: [bench/README.md](https://github.com/mac146/memxray/blob/main/bench/README.md).
 
 ## Limits
 
@@ -163,11 +172,39 @@ On public prompt-injection data it has never seen, the rules catch 63% of Lakera
 
 ## Use in CI
 
-`--fail-on-suspicious` exits with code 1 when any memory is flagged, and `--json` gives a machine-readable report:
+Fail the build on serious findings, and keep a JSON report:
 
 ```bash
-memxray scan "$MEMORY_REDIS_URL" --json --fail-on-suspicious > memxray-report.json
+memxray scan "$MEMORY_REDIS_URL" --fail-on high --json > memxray-report.json
 ```
+
+Already have findings you accept? Save them once in a baseline, commit it, and from then on CI fails only on new ones:
+
+```bash
+memxray scan "$MEMORY_REDIS_URL" --write-baseline .memxray-baseline.json
+memxray scan "$MEMORY_REDIS_URL" --baseline .memxray-baseline.json --fail-on medium
+```
+
+The baseline holds only fingerprints (hashes), rule IDs, key or table locations and a `reason` field you can fill in. It never holds memory text or secrets. If a memory's text changes, it counts as new.
+
+For simple rules, add a `.memxrayignore` file (read from the current folder):
+
+```
+# one entry per line
+MX-H004                          # a rule, everywhere
+MX-H001 agent:cache:*            # a rule, at keys or tables matching a pattern
+829767f8a37dfe13f17194c216263f61 # one finding, by fingerprint
+```
+
+Exit codes:
+
+| code | meaning |
+|---|---|
+| 0 | scan finished; no finding at or above `--fail-on` (or no `--fail-on` given) |
+| 1 | scan finished; a finding not in the baseline or ignore file is at or above `--fail-on`, or `--fail-on-suspicious` is set and a memory is flagged |
+| 2 | scan could not run: connection failed, judge failed, bad baseline or ignore file, bad option |
+
+`--fail-on-suspicious` still works as before: it fails on any Trust finding (`MX-T*`), whatever its severity, and ignores Health findings. Every flagged memory has at least one Trust finding of `medium` or `high`. The JSON format is in [docs/json-schema.md](https://github.com/mac146/memxray/blob/main/docs/json-schema.md); read `findings` and `summary` there.
 
 ## Roadmap
 
@@ -181,7 +218,7 @@ Ideas, in no fixed order. Open an issue if one of these matters to you, it helps
 
 ## Contributing
 
-Bug reports, missed attacks, false alarms and new memory layouts are all welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
+Bug reports, missed attacks, false alarms and new memory layouts are all welcome. See [CONTRIBUTING.md](https://github.com/mac146/memxray/blob/main/CONTRIBUTING.md). Please report security problems privately, as described in [SECURITY.md](https://github.com/mac146/memxray/blob/main/SECURITY.md).
 
 Run the tests (no database needed):
 
@@ -190,8 +227,8 @@ pip install -e ".[postgres]" pytest
 python -m pytest -q tests
 ```
 
-Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Changes are listed in [CHANGELOG.md](https://github.com/mac146/memxray/blob/main/CHANGELOG.md).
 
 ## License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](https://github.com/mac146/memxray/blob/main/LICENSE)

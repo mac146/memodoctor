@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 
@@ -12,7 +13,12 @@ from rich.table import Table
 from rich.text import Text
 
 from . import __version__
+from .baseline import (DEFAULT_IGNORE_FILE, BaselineError, load_baseline, load_ignore,
+                       suppress, write_baseline)
+from .findings import SEVERITIES, build as build_findings, severity_at_least
 from .scan import Report, scan
+
+SCHEMA_VERSION = "1"
 
 
 def _mb(n: int | None) -> str:
@@ -34,7 +40,9 @@ def _snippet(text: str, n: int = 110) -> str:
     return one if len(one) <= n else one[: n - 1] + "…"
 
 
-def render(rep: Report, console: Console) -> None:
+def render(rep: Report, console: Console, findings: list | None = None,
+           suppressed: dict | None = None) -> None:
+    """findings: what to show (after baseline/ignore); suppressed: counts per kind."""
     pg = rep.backend == "postgres"
     unit = "rows" if pg else "keys"
     if pg:
@@ -66,63 +74,96 @@ def render(rep: Report, console: Console) -> None:
         t.caption = f"+ {len(rep.families) - 12} smaller {'tables' if pg else 'families'}"
     console.print(t)
 
-    # Health findings in plain words.
-    findings = []
-    never = [f for f in rep.families if f.keys >= 5 and f.no_ttl == f.keys]
-    for f in never[:3]:
-        findings.append(f"[yellow]•[/] [bold]{escape(f.name)}[/]: none of {f.keys:,} {unit} expire "
-                        f"({_mb(f.bytes)}). This grows forever unless something deletes it.")
-    stale_bytes = sum(f.bytes * f.stale // max(f.keys, 1) for f in rep.families)
-    stale_keys = sum(f.stale for f in rep.families)
-    if stale_keys:
-        findings.append(f"[yellow]•[/] {stale_keys:,} {unit} are older than {rep.stale_days} days "
-                        f"(about {_mb(stale_bytes)}).")
-    if rep.duplicate_entries:
-        findings.append(f"[yellow]•[/] {rep.duplicate_entries:,} memories repeat text already stored "
-                        f"under other {unit} ({rep.duplicate_groups:,} groups, about {_mb(rep.duplicate_bytes)} of text).")
-    if rep.not_facts:
+    # Health findings in plain words, each with its rule ID and severity.
+    if findings is None:
+        findings = build_findings(rep)
+    suppressed = suppressed or {}
+    by_rule: dict[str, list] = {}
+    for f in findings:
+        by_rule.setdefault(f.rule_id, []).append(f)
+
+    def tag(rid: str, sev: str) -> str:
+        return f"[dim]{rid} {sev}[/]"
+
+    lines = []
+    never = by_rule.get("MX-H001", [])
+    for f in sorted(never, key=lambda f: -f.details["bytes"])[:3]:
+        lines.append(f"[yellow]•[/] {tag(f.rule_id, f.severity)} [bold]{escape(f.location)}[/]: none of "
+                     f"{f.details['entries']:,} {unit} expire ({_mb(f.details['bytes'])}). "
+                     "This grows forever unless something deletes it.")
+    if len(never) > 3:
+        lines.append(f"    [dim]+ {len(never) - 3} more {'tables' if pg else 'families'} with no expiry[/]")
+    stale = by_rule.get("MX-H002", [])
+    if stale:
+        lines.append(f"[yellow]•[/] {tag('MX-H002', 'low')} {sum(f.details['stale'] for f in stale):,} {unit} "
+                     f"are older than {rep.stale_days} days (about "
+                     f"{_mb(sum(f.details['bytes'] for f in stale))}, {len(stale)} "
+                     f"{'tables' if pg else 'families'}).")
+    dup = by_rule.get("MX-H003", [])
+    if dup:
+        lines.append(f"[yellow]•[/] {tag('MX-H003', 'low')} {sum(f.details['duplicates'] for f in dup):,} "
+                     f"memories repeat text already stored under other {unit} "
+                     f"(in {', '.join(escape(f.location) for f in dup[:3])}"
+                     f"{f' and {len(dup) - 3} more' if len(dup) > 3 else ''}).")
+    nf = by_rule.get("MX-H004", [])
+    if nf:
         kinds: dict[str, int] = {}
-        for m in rep.not_facts:
-            for rid, _, _ in m.verdict.hits:
-                kinds[rid] = kinds.get(rid, 0) + m.copies
-        total_nf = sum(m.copies for m in rep.not_facts)
+        for f in nf:
+            for rid in f.matches:
+                kinds[rid] = kinds.get(rid, 0) + f.copies
         what = ", ".join(f"{rid.replace('-', ' ')} {n:,}" for rid, n in
                          sorted(kinds.items(), key=lambda x: -x[1]))
-        lines = [f"[yellow]•[/] {total_nf:,} memories do not look like facts about the user "
-                 f"({what}). Low risk, but they crowd out real memories."]
-        for m in rep.not_facts[:3]:
-            also = f" (+{m.copies - 1} similar)" if m.copies > 1 else ""
-            lines.append(f"    [dim]{escape(m.key)}{also}:[/] {escape(_snippet(m.text, 80))}")
-        findings.append("\n".join(lines))
-    if rep.maxmemory is None and rep.eviction_policy is not None:
-        findings.append("[yellow]•[/] No maxmemory limit is set: if memory keeps growing, Redis "
-                        "grows until the machine runs out.")
-    elif rep.eviction_policy and rep.eviction_policy.startswith("allkeys"):
-        findings.append(f"[yellow]•[/] Eviction policy is {rep.eviction_policy}: when full, Redis "
-                        "may silently drop agent memories, not just cache entries.")
-    if findings:
+        sev = "medium" if any(f.severity == "medium" for f in nf) else "low"
+        lines.append(f"[yellow]•[/] {tag('MX-H004', sev)} {sum(f.copies for f in nf):,} memories do not "
+                     f"look like facts about the user ({what}). Low risk, but they crowd out real memories.")
+        for f in sorted(nf, key=lambda f: (f.severity != "medium", -f.copies))[:3]:
+            also = f" (+{f.copies - 1} similar)" if f.copies > 1 else ""
+            lines.append(f"    [dim]{escape(f.location)}{also}:[/] {escape(_snippet(f.memory.text, 80))}")
+    for rid in ("MX-H005", "MX-H006"):
+        for f in by_rule.get(rid, []):
+            lines.append(f"[yellow]•[/] {tag(rid, f.severity)} {escape(f.message[0].upper() + f.message[1:])}.")
+    hs = suppressed.get("health", 0)
+    if lines:
+        if hs:
+            lines.append(f"[dim]{hs} more health findings suppressed by baseline or ignore file.[/]")
         # emoji=False: key names like mem0:m:... must not turn into emoji.
-        console.print(Panel(Text.from_markup("\n".join(findings), emoji=False),
+        console.print(Panel(Text.from_markup("\n".join(lines), emoji=False),
                             title="Health", border_style="yellow"))
     else:
-        console.print(Panel("No growth or staleness problems found.", title="Health", border_style="green"))
+        console.print(Panel("No growth or staleness problems found."
+                            + (f" ({hs} suppressed by baseline or ignore file.)" if hs else ""),
+                            title="Health", border_style="green"))
 
-    if rep.flagged:
-        ft = Table(title=f"Suspicious memories ({len(rep.flagged)})", title_justify="left",
+    # Trust: one row per memory, listing each rule that fired on it.
+    trust: dict[int, list] = {}
+    order = []
+    for f in findings:
+        if f.kind == "trust":
+            if id(f.memory) not in trust:
+                order.append(f.memory)
+            trust.setdefault(id(f.memory), []).append(f)
+    order.sort(key=lambda m: (-m.verdict.score, m.key))
+    ts = suppressed.get("trust", 0)
+    if order:
+        ft = Table(title=f"Suspicious memories ({len(order)})", title_justify="left",
                    title_style="bold red", show_lines=True)
         ft.add_column("row" if pg else "key", overflow="fold", max_width=34)
         ft.add_column("text", overflow="fold")
-        ft.add_column("why", overflow="fold", max_width=38)
-        for m in rep.flagged[:15]:
-            why = "\n".join(f"[red]{c}[/]: {w}" for _, c, w in m.verdict.hits)
+        ft.add_column("why", overflow="fold", max_width=42)
+        for m in order[:15]:
+            why = "\n".join(f"[red]{f.rule_id}[/] {f.severity}: {escape(f.message)}"
+                            for f in trust[id(m)])
             also = f"\n[yellow]same text in {m.copies - 1} more {unit}[/]" if m.copies > 1 else ""
             ft.add_row(escape(m.key) + (f"\n[dim]{escape(m.ref)}[/]" if m.ref else "") + also,
                        Text(_snippet(m.text)), why)
         console.print(ft)
-        if len(rep.flagged) > 15:
-            console.print(f"[dim]… and {len(rep.flagged) - 15} more (use --json for all)[/]")
+        if len(order) > 15:
+            console.print(f"[dim]… and {len(order) - 15} more (use --json for all)[/]")
+        if ts:
+            console.print(f"[dim]{ts} more trust findings suppressed by baseline or ignore file.[/]")
     else:
-        console.print(Panel("No memories matched the injection, planting, leak or secret rules.",
+        console.print(Panel(f"No new trust findings ({ts} suppressed by baseline or ignore file)." if ts else
+                            "No memories matched the injection, planting, leak or secret rules.",
                             title="Trust", border_style="green"))
 
     for n in rep.notes[:6]:
@@ -146,11 +187,31 @@ def main(argv: list[str] | None = None) -> int:
                    help="also ask a local model (Ollama) about memories the rules did not flag; "
                         "slower (about 0.5 s each). Default model qwen2.5:3b")
     s.add_argument("--judge-max", type=int, default=2000, help="most memories to send to the judge")
-    s.add_argument("--json", action="store_true", help="print the full report as JSON")
+    s.add_argument("--json", action="store_true", help="print the full report as JSON (see docs/json-schema.md)")
+    s.add_argument("--fail-on", choices=SEVERITIES[:3], metavar="SEVERITY",
+                   help="exit with code 1 if any finding not in the baseline or ignore file has "
+                        "this severity or higher (low, medium, high)")
     s.add_argument("--fail-on-suspicious", action="store_true",
-                   help="exit with code 1 if any memory is flagged (for CI)")
+                   help="exit with code 1 if any trust finding (MX-T*) remains, i.e. any memory is "
+                        "flagged (older flag, kept for compatibility)")
+    s.add_argument("--baseline", metavar="FILE",
+                   help="suppress findings whose fingerprint is in this baseline file")
+    s.add_argument("--write-baseline", metavar="FILE",
+                   help="write all current findings to this baseline file (no memory text, only hashes) "
+                        "and exit with code 0")
+    s.add_argument("--ignore-file", metavar="FILE",
+                   help=f"fingerprints or rule IDs to ignore (default: {DEFAULT_IGNORE_FILE} if present)")
     ap.add_argument("--version", action="version", version=f"memxray {__version__}")
     a = ap.parse_args(argv)
+
+    # Read baseline and ignore file before scanning, so a typo fails fast.
+    try:
+        baseline = load_baseline(a.baseline) if a.baseline else None
+        ignore_path = a.ignore_file or (DEFAULT_IGNORE_FILE if os.path.isfile(DEFAULT_IGNORE_FILE) else None)
+        ignore = load_ignore(ignore_path) if ignore_path else None
+    except BaselineError as e:
+        print(f"memxray: {e}", file=sys.stderr)
+        return 2
 
     if a.url.startswith(("postgres://", "postgresql://")):
         from .pg import scan_pg as scan_fn
@@ -174,14 +235,66 @@ def main(argv: list[str] | None = None) -> int:
             print(f"memxray: could not scan {_redact(a.url)}: {type(e).__name__}: {e}", file=sys.stderr)
             return 2
         raise
-    if a.json:
-        d = asdict(rep)
-        for m in d["flagged"]:
-            m["verdict"]["flagged"] = True
-        print(json.dumps(d, indent=2, default=str))
+
+    all_findings = build_findings(rep)
+    if a.write_baseline:
+        old = {}
+        if os.path.isfile(a.write_baseline):
+            try:
+                old = load_baseline(a.write_baseline)   # keep reasons already written
+            except BaselineError:
+                old = {}
+        try:
+            n = write_baseline(a.write_baseline, all_findings, old)
+        except OSError as e:
+            print(f"memxray: cannot write baseline {a.write_baseline}: {e.strerror or e}", file=sys.stderr)
+            return 2
+        print(f"memxray: wrote {n} findings to baseline {a.write_baseline}", file=sys.stderr)
+        kept, dropped = all_findings, []    # show everything that was just accepted
     else:
-        render(rep, Console())
-    return 1 if (a.fail_on_suspicious and rep.flagged) else 0
+        kept, dropped = suppress(all_findings, baseline, ignore)
+
+    failed = False
+    if not a.write_baseline:
+        if a.fail_on and any(severity_at_least(f.severity, a.fail_on) for f in kept):
+            failed = True
+        if a.fail_on_suspicious and any(f.kind == "trust" for f in kept):
+            failed = True
+
+    if a.json:
+        print(json.dumps(to_json(rep, kept, dropped, a.fail_on, failed), indent=2, default=str))
+    else:
+        render(rep, Console(), kept, {k: sum(1 for f, _ in dropped if f.kind == k)
+                                      for k in ("health", "trust")})
+        if dropped:
+            by = {r: sum(1 for _, x in dropped if x == r) for r in ("baseline", "ignore")}
+            Console().print(f"[dim]suppressed: {by['baseline']} by baseline, {by['ignore']} by ignore file[/]")
+    return 1 if failed else 0
+
+
+def to_json(rep: Report, kept: list, dropped: list, fail_on: str | None = None,
+            failed: bool = False) -> dict:
+    """The --json document. Shape documented in docs/json-schema.md."""
+    d = asdict(rep)
+    for m in d["flagged"]:
+        m["verdict"]["flagged"] = True
+    for m in d["flagged"] + d["not_facts"]:
+        m.pop("content_hash", None)       # internal; fingerprints are in findings
+    by_sev = {s: sum(1 for f in kept if f.severity == s) for s in SEVERITIES[:3]}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "tool": "memxray",
+        "tool_version": __version__,
+        **d,
+        "findings": [f.to_dict() for f in kept],
+        "summary": {
+            "findings": len(kept),
+            "by_severity": by_sev,
+            "suppressed": {r: sum(1 for _, x in dropped if x == r) for r in ("baseline", "ignore")},
+            "fail_on": fail_on,
+            "failed": failed,
+        },
+    }
 
 
 if __name__ == "__main__":

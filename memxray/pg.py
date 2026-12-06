@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from . import detect
 from .scan import (OWNER_FIELDS, READ_CAP, TEXT_FIELDS, Family, Memory, Report,
                    _HASH_OR_UUID, _age_from_json, _looks_binary, _normal, _redact,
-                   _strings, note_not_fact)
+                   _strings, add_memory, duplicate_families, note_not_fact)
 
 # LangGraph chat history: every snapshot repeats earlier messages by design.
 HISTORY_TABLES = {"checkpoints", "checkpoint_blobs", "checkpoint_writes"}
@@ -263,12 +263,7 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                         if judge is not None:
                             v = judge.review(text, v)
                         if v.flagged:
-                            n = _normal(text)
-                            if n in flagged:
-                                if flagged[n].key != rowkey:
-                                    flagged[n].copies += 1
-                            else:
-                                flagged[n] = Memory(rowkey, detect.mask_secrets(text), ref, v)
+                            add_memory(flagged, _normal(text), rowkey, ref, text, v)
             families.append(fam)
         conn.rollback()
 
@@ -287,9 +282,10 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
         seconds=time.time() - t0, used_memory=db_size, maxmemory=None, eviction_policy=None,
         stale_days=stale_days,
         families=sorted(families, key=lambda f: f.bytes, reverse=True),
-        flagged=sorted(flagged.values(), key=lambda m: m.verdict.score, reverse=True),
+        flagged=sorted(flagged.values(), key=lambda m: (-m.verdict.score, m.key)),
         duplicate_groups=len(groups), duplicate_entries=sum(len(g) - 1 for g in groups),
         duplicate_bytes=sum(sum(sorted(g.values())[1:]) for g in groups),
         notes=notes, libraries=sorted(libraries), backend="postgres",
-        not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies)),
+        not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies, m.key)),
+        duplicate_families=duplicate_families(groups, lambda rowkey: rowkey.split(" [", 1)[0]),
     )
