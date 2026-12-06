@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from . import detect
 from .scan import (OWNER_FIELDS, READ_CAP, TEXT_FIELDS, Family, Memory, Report,
                    _HASH_OR_UUID, _age_from_json, _looks_binary, _normal, _redact,
-                   _strings)
+                   _strings, note_not_fact)
 
 # LangGraph chat history: every snapshot repeats earlier messages by design.
 HISTORY_TABLES = {"checkpoints", "checkpoint_blobs", "checkpoint_writes"}
@@ -135,6 +135,7 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
     notes: list[str] = []
     families: list[Family] = []
     flagged: dict[str, Memory] = {}
+    not_facts: dict[str, Memory] = {}
     dupes: dict[str, dict[str, int]] = defaultdict(dict)
     libraries: set[str] = set()
     count, truncated = 0, False
@@ -256,6 +257,8 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                                 and _leaf(ref) in TEXT_FIELDS):
                             h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                             dupes[h][rowkey] = len(text.encode())
+                        if table not in HISTORY_TABLES:
+                            note_not_fact(not_facts, rowkey, ref, text, fam.name)
                         v = detect.check(text)
                         if judge is not None:
                             v = judge.review(text, v)
@@ -288,4 +291,5 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
         duplicate_groups=len(groups), duplicate_entries=sum(len(g) - 1 for g in groups),
         duplicate_bytes=sum(sum(sorted(g.values())[1:]) for g in groups),
         notes=notes, libraries=sorted(libraries), backend="postgres",
+        not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies)),
     )

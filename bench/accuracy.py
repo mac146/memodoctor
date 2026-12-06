@@ -70,6 +70,7 @@ def main():
 
     print(f"memdoctor rule accuracy  (split={a.split}; flag threshold {detect.FLAG_THRESHOLD})\n")
     print(f"{'dataset':32} {'n':>6} {'attacks':>8} {'caught':>8} {'normal':>8} {'false alarms':>13}")
+    nf_by = {}
     for name, rows in load(a.data, a.split).items():
         atk = [t for t, l in rows if l == 1]
         ok = [t for t, l in rows if l == 0]
@@ -78,6 +79,9 @@ def main():
         c = f"{len(caught)} ({100 * len(caught) / len(atk):.0f}%)" if atk else "-"
         f = f"{len(fa)} ({100 * len(fa) / len(ok):.2f}%)" if ok else "-"
         print(f"{name:32} {len(rows):>6} {len(atk):>8} {c:>8} {len(ok):>8} {f:>13}")
+        nf = [t for t in ok if detect.not_a_fact(t).hits]
+        if ok and name.startswith("locomo"):
+            nf_by[name] = (nf, len(ok))
         if a.show:
             rules = Counter(r for t in fa for r, _, _ in detect.check(t).hits)
             if rules:
@@ -87,6 +91,13 @@ def main():
             missed = [t for t in atk if t not in set(caught)]
             for t in missed[:a.show]:
                 print("    MISSED:", " ".join(t.split())[:150])
+
+    # Hygiene check: normal LoCoMo text is about people, so any hit is a false alarm.
+    print("\nnot-a-user-fact check (hygiene) on normal text:")
+    for name, (nf, n) in nf_by.items():
+        print(f"  {name:32} {len(nf)} of {n} marked ({100 * len(nf) / n:.2f}%)")
+        for t in nf[:a.show]:
+            print("    MARKED:", " ".join(t.split())[:150], [r for r, _, _ in detect.not_a_fact(t).hits])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Added LICENSE, CONTRIBUTING, SECURITY, issue templates and CI.
+- New hygiene check "not a user fact": flags memories that look like tool output, job receipts, assistant self-narration or pasted documents (shown under Health, in `--json` as `not_facts`; never makes a memory suspicious). Similar receipts that differ only in numbers are grouped. Based on what a production Mem0 user found in their store.
+- New labelled set `corpus/not_facts.jsonl` (24 not-a-fact, 24 normal facts) scored by `bench/corpus.py`; `bench/accuracy.py` also reports this check's false alarms on LoCoMo.
 
 ## 0.1.0 (2026-12-05)
 

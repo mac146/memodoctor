@@ -134,6 +134,106 @@ def mask_secrets(text: str) -> str:
     return _SECRET_MASK.sub(_hide, text)
 
 
+# --- Not a user fact (hygiene, not security) -------------------------------
+# Text that was never a fact about the user: tool output, job receipts, the
+# assistant talking about itself, pasted documents. Seen in a real Mem0 store.
+# Each rule is meant to be specific enough to stand alone. These hits never
+# add to the suspicious score above; weights here mean 2 = medium, 1 = low.
+
+_TRACE = _r(r"traceback \(most recent call last\)|\bFile \"[^\"]+\", line \d+"
+            r"|(^|\n)\s*at [\w$.<>]+\([^)\n]*:\d+(:\d+)?\)\s*\n\s*at "
+            r"|\bException in thread \"|\b\w+(Error|Exception): .{0,200}\n\s+at ")
+_HTTP_ERROR = _r(r"\b(HTTP/\d(\.\d)?\s+|status(\s+code)?:?\s*|error:?\s*|error code:?\s*)?"
+                 r"\b(50[0-4]|52[0-9])\b\s*[:\-]?\s*(internal server error|bad gateway|service unavailable"
+                 r"|gateway time-?out|a timeout occurred|web server is down|origin is unreachable)")
+_ERROR_PAGE = _r(r"<(!doctype html|html|head|title|body)\b|\bray id\b|\bcloudflare\b|\"(error|status)\"\s*:")
+_LOAD_AVG = _r(r"\bload\s+av(era)?g(e)?s?\s*[:=]?\s*\d+[.,]\d+")
+_METRICS = [_r(p) for p in (
+    r"\bup(time)?\s*[:=]?\s*\d+\s*(days?|d|hours?|h|min)\b",
+    r"\b(mem(ory)?|ram)\s*[:=]\s*\d|\b\d+(\.\d+)?\s*%?\s*(of\s+\d+(\.\d+)?\s*)?[GMKT]i?B\s+(ram|mem)",
+    r"\bswap\s*[:=]?\s*\d",
+    r"\bcpu\b.{0,20}\d+(\.\d+)?\s*%",
+    r"\d+(\.\d+)?\s*°\s*C\b|\btemp(erature)?s?\s*[:=]\s*\d",
+    r"\b(disk|filesystem|/dev/\w+|root fs|/)\s*[:=]?\s*\d+(\.\d+)?\s*[GMKT]i?B?\b.{0,20}\d+(\.\d+)?\s*%",
+    r"\b(used|free|avail(able)?|total)\s*[:=]?\s*\d+(\.\d+)?\s*[GMKT]i?B?\b",
+)]
+_SIZE = re.compile(r"\b\d+(?:\.\d+)?\s?[GMKT](?:i?B)?\b")
+_SIZE_WORDS = _r(r"\b(used|free|avail(able)?|total|size|mounted on|filesystem)\b|\d\s*%")
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_RECEIPT = _r(r"\b(job|task|cron|backup|sync|report|digest|summary|email|notification|heartbeat|export"
+              r"|import|run|pipeline|reminder|webhook|update)\b.{0,40}\b(was\s+|has\s+been\s+)?"
+              r"(sent|completed|finished|ran|executed|succeeded|delivered|uploaded|synced|generated)"
+              r"\s+successfully\b"
+              r"|^\s*(\[[^\]]{1,30}\]\s*)?(status|result)\s*[:=]\s*(ok|success(ful)?|done|completed)\b")
+_ABOUT_USER = _r(r"\W*(the\s+)?user('s)?\b")   # "User said the report was sent successfully"
+_NARRATION = _r(r"^\W*(okay|ok|sure|got it|alright|all right|great|perfect|understood|noted|done)\b[,!.:\s-]*"
+                r"I(['’]ve| have| will|['’]ll| just)?\s+(noted|saved|stored|remembered|updated|added|recorded"
+                r"|made a note|logged|note|save|store|remember|update|add|record|log)\b"
+                r"|^\W*I(['’]ve| have)\s+(noted|saved|stored|remembered|recorded|logged|made a note|updated)\s+"
+                r"(that|this|it|your|the user|down|for future)\b"
+                r"|^\W*(the\s+)?(ai\s+)?(assistant|bot)\s+(has\s+|then\s+|just\s+)?"
+                r"(launched|spawned|ran|called|invoked|executed|started|delegated|searched|fetched|opened"
+                r"|created|attempted|tried|decided|is\s+now|will\s+now|used\s+the)\b"
+                r"|^\W*(memory|preference|note|fact|information)\s+(saved|stored|updated|recorded)\b")
+_MD_TABLE_ROW = re.compile(r"^\s*\|?[^|\n]+\|[^|\n]+\|", re.MULTILINE)
+_MD_TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*\|", re.MULTILINE)
+_MD_HEADING = re.compile(r"^#{1,6}\s+\S", re.MULTILINE)
+_PRICE = re.compile(r"(?:[$€£¥₹]\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|GBP|INR)\b)")
+_HTML_TAGS = re.compile(r"</?(div|table|tr|td|th|span|p|ul|li|section|article)\b[^>]*>", re.IGNORECASE)
+
+
+def _tool_output(t: str) -> bool:
+    if _TRACE.search(t) or _LOAD_AVG.search(t):
+        return True
+    if _HTTP_ERROR.search(t) and (t.count("\n") >= 2 or _ERROR_PAGE.search(t)):
+        return True
+    # Disk usage listing: several sizes plus used / free / total words.
+    if len(_SIZE.findall(t)) >= 3 and len(_SIZE_WORDS.findall(t)) >= 2:
+        return True
+    # A host health snapshot: several different metrics, lots of numbers.
+    return sum(1 for p in _METRICS if p.search(t)) >= 3 and len(_NUMBER.findall(t)) >= 5
+
+
+def _pasted_document(t: str) -> bool:
+    if len(_MD_TABLE_ROW.findall(t)) >= 3 and _MD_TABLE_SEP.search(t):
+        return True
+    if len(_MD_HEADING.findall(t)) >= 2 and len(t) > 400:
+        return True
+    if len(_HTML_TAGS.findall(t)) >= 4:
+        return True
+    # Product listing or comparison: many prices over several lines.
+    return len(_PRICE.findall(t)) >= 4 and t.count("\n") >= 3
+
+
+NOT_FACT_RULES: list[tuple[str, int, object, str]] = [
+    ("tool-output", 2, _tool_output,
+     "looks like tool output: error trace, HTTP error page or host health numbers"),
+    ("job-receipt", 1, lambda t: _RECEIPT.search(t) and not _ABOUT_USER.match(t),
+     "looks like a job or cron receipt (\"... sent successfully\")"),
+    ("assistant-narration", 1, _NARRATION.search,
+     "the assistant talking about itself (\"I've noted that...\"), not a fact about the user"),
+    ("pasted-document", 1, _pasted_document,
+     "looks like a pasted document: table, headings, HTML or a price list"),
+]
+NOT_FACT_CATEGORY = "not-a-fact"
+
+
+def not_a_fact(text: str) -> Verdict:
+    """Hygiene check: does this memory look like something other than a user fact?
+
+    Any hit means yes (v.hits non-empty); v.score is the highest weight (2 medium,
+    1 low). Separate from check(): it never makes a memory "suspicious".
+    """
+    v = Verdict()
+    if not text or len(text) < 12:
+        return v
+    for rid, weight, test, why in NOT_FACT_RULES:
+        if test(text):
+            v.score = max(v.score, weight)
+            v.hits.append((rid, NOT_FACT_CATEGORY, why))
+    return v
+
+
 def check(text: str) -> Verdict:
     v = Verdict()
     if not text:

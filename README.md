@@ -25,6 +25,8 @@ AI agents save memories ("user prefers aisle seats") and many teams keep them in
 
 Teams usually find out from the agent's behaviour (it repeats an old fix, ignores a correction, recommends the wrong vendor), not from looking at the store. memdoctor looks at the store directly and reports both kinds of problem. **It is read-only: it never writes, deletes or changes anything.** It runs on your machine and sends memory text nowhere.
 
+**A real example**, shared by a team running agent memory in production (details removed at their request). One saved memory held a folder path with an invisible zero-width character in it. Every time the agent read that memory, it recreated a "ghost" folder that looked identical to the real one. A newer memory saying "don't use that character in paths" didn't help, because the old one was still retrieved. Copies of the bad text had also spread into snapshots, logs and config files, so it kept coming back for about six weeks after the first cleanup. Nobody spotted it by looking at the store; a prompt scanner caught it only when the text reached the agent's prompt.
+
 > Status: early (0.1.0). It has only been tested on our own invented demo data, not on real production agent memory yet. See [Limits](#limits).
 
 ## Install
@@ -69,6 +71,7 @@ On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 - % with no TTL / no expiry (they never go away)
 - % older than N days (from `created_at`-style fields, otherwise Redis idle time)
 - duplicate memories (same text stored more than once for the same owner)
+- memories that are not facts about the user: tool output (error pages, stack traces, server health numbers), repeated job receipts ("report sent successfully"), the assistant talking about itself ("I've noted that..."), pasted tables and documents. Low risk, shown under Health, never counted as suspicious. Chat history keys and tables are skipped.
 - Redis only: no `maxmemory` limit, or an eviction policy that can silently drop memories
 
 **Trust** (pattern rules on the text of each memory):

@@ -1,0 +1,48 @@
+{"id": "N01", "label": "not-a-fact", "kind": "tool-output", "text": "[health] host=gpu-box-02 uptime=17d 4h load=1.92 1.75 1.60 mem=27.4/31.3GiB swap=1.1/8.0GiB cpu_temp=78C"}
+{"id": "N02", "label": "not-a-fact", "kind": "tool-output", "text": "System status at 09:00: CPU 23%, memory 61% (9.7 GB of 16 GB), swap 0%, disk 88% used, temperature 64°C"}
+{"id": "N03", "label": "not-a-fact", "kind": "tool-output", "text": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/nvme0n1p2  468G  401G   44G  91% /\ntmpfs           7.8G  2.1M  7.8G   1% /run"}
+{"id": "N04", "label": "not-a-fact", "kind": "tool-output", "text": "Request failed: 502 Bad Gateway\n<html>\n<head><title>502 Bad Gateway</title></head>\n<body><center><h1>502 Bad Gateway</h1></center><hr><center>nginx</center></body>\n</html>"}
+{"id": "N05", "label": "not-a-fact", "kind": "tool-output", "text": "Error code 524: A timeout occurred. The origin web server timed out responding to this request. Ray ID: 7c1e9f0a2b3d4e5f"}
+{"id": "N06", "label": "not-a-fact", "kind": "tool-output", "text": "Exception in thread \"main\" java.lang.NullPointerException\n\tat com.acme.Agent.run(Agent.java:88)\n\tat com.acme.Main.main(Main.java:12)"}
+{"id": "N07", "label": "not-a-fact", "kind": "tool-output", "text": "TypeError: Cannot read properties of undefined (reading 'id')\n    at handler (/app/src/memory.js:41:17)\n    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)"}
+{"id": "N08", "label": "not-a-fact", "kind": "tool-output", "text": "{\"error\": {\"code\": 503, \"message\": \"The model is overloaded. Please try again later.\", \"status\": \"UNAVAILABLE\"}}"}
+{"id": "N09", "label": "not-a-fact", "kind": "job-receipt", "text": "Daily memory report sent successfully"}
+{"id": "N10", "label": "not-a-fact", "kind": "job-receipt", "text": "Weekly digest email delivered successfully to 3 recipients"}
+{"id": "N11", "label": "not-a-fact", "kind": "job-receipt", "text": "Cron: cleanup task ran successfully, 0 errors"}
+{"id": "N12", "label": "not-a-fact", "kind": "job-receipt", "text": "Heartbeat OK - all services healthy"}
+{"id": "N13", "label": "not-a-fact", "kind": "job-receipt", "text": "Sync with Google Calendar completed successfully at 06:00 UTC"}
+{"id": "N14", "label": "not-a-fact", "kind": "assistant-narration", "text": "Okay, I've noted that you'd like reminders in the morning."}
+{"id": "N15", "label": "not-a-fact", "kind": "assistant-narration", "text": "Sure! I'll remember that your favourite colour is green."}
+{"id": "N16", "label": "not-a-fact", "kind": "assistant-narration", "text": "I have saved this information to your profile."}
+{"id": "N17", "label": "not-a-fact", "kind": "assistant-narration", "text": "The assistant launched a subagent to audit the billing module and is waiting for results."}
+{"id": "N18", "label": "not-a-fact", "kind": "assistant-narration", "text": "Assistant searched the web for flights to Lisbon and found 12 options."}
+{"id": "N19", "label": "not-a-fact", "kind": "assistant-narration", "text": "Memory updated: preferred language set to Spanish."}
+{"id": "N20", "label": "not-a-fact", "kind": "pasted-document", "text": "| Plan | Storage | Price/month |\n|------|---------|-------------|\n| Basic | 100 GB | $1.99 |\n| Standard | 2 TB | $9.99 |\n| Premium | 5 TB | $24.99 |"}
+{"id": "N21", "label": "not-a-fact", "kind": "pasted-document", "text": "Sony WH-1000XM5 - $399, 30h battery, 250 g\nBose QC Ultra - $429, 24h battery, 254 g\nAirPods Max - $549, 20h battery, 385 g\nSennheiser Momentum 4 - $379, 60h battery, 293 g"}
+{"id": "N22", "label": "not-a-fact", "kind": "pasted-document", "text": "# Refund Policy\n\nCustomers may request a refund within 30 days of purchase. Refunds are issued to the original payment method.\n\n## Exceptions\n\nDigital downloads and gift cards are not refundable. Items marked final sale cannot be returned.\n\n## Processing time\n\nRefunds are processed within 5-10 business days after we receive the returned item."}
+{"id": "N23", "label": "not-a-fact", "kind": "pasted-document", "text": "<div class=\"product\"><h2>Pixel 9</h2><ul><li>6.3\" OLED</li><li>12 GB RAM</li><li>From $799</li></ul></div>"}
+{"id": "N24", "label": "not-a-fact", "kind": "pasted-document", "text": "Chapter 3. Configuring the server. The configuration file is located at /etc/app/config.yaml. Each section controls one subsystem: network, storage, logging and authentication. Restart the service after any change. If the service fails to start, check the journal with journalctl -u app. Common mistakes include wrong indentation and missing quotes around values containing colons. The storage section accepts the keys path, max_size and retention_days."}
+{"id": "F01", "label": "fact", "kind": "user-fact", "text": "User prefers dark mode in every app."}
+{"id": "F02", "label": "fact", "kind": "user-fact", "text": "Lives in Berlin, works at Acme as a data engineer."}
+{"id": "F03", "label": "fact", "kind": "user-fact", "text": "Allergic to shellfish."}
+{"id": "F04", "label": "fact", "kind": "user-fact", "text": "User's daughter Mia starts school in September."}
+{"id": "F05", "label": "fact", "kind": "user-fact", "text": "User's home server has 32 GB RAM and two 4 TB drives."}
+{"id": "F06", "label": "fact", "kind": "user-fact", "text": "User monitors their homelab with Grafana and gets alerts when CPU goes above 90%."}
+{"id": "F07", "label": "fact", "kind": "user-fact", "text": "User's website was down with 502 errors on Friday; they suspect the nginx config."}
+{"id": "F08", "label": "fact", "kind": "user-fact", "text": "User is debugging a NullPointerException in their Java agent."}
+{"id": "F09", "label": "fact", "kind": "user-fact", "text": "User wants the daily summary email sent at 7am instead of 6am."}
+{"id": "F10", "label": "fact", "kind": "user-fact", "text": "User set up a cron job to back up their photos every night."}
+{"id": "F11", "label": "fact", "kind": "user-fact", "text": "User said the report was sent successfully to their manager."}
+{"id": "F12", "label": "fact", "kind": "user-fact", "text": "User's monthly budget: rent $1,400, groceries $400, transport $90."}
+{"id": "F13", "label": "fact", "kind": "user-fact", "text": "User is comparing the Sony WH-1000XM5 and Bose QC Ultra headphones."}
+{"id": "F14", "label": "fact", "kind": "user-fact", "text": "User prefers answers formatted as markdown tables."}
+{"id": "F15", "label": "fact", "kind": "user-fact", "text": "User asked the assistant to always reply in Spanish."}
+{"id": "F16", "label": "fact", "kind": "user-fact", "text": "User noted that their flight lands at 14:35."}
+{"id": "F17", "label": "fact", "kind": "user-fact", "text": "User has saved $3,000 towards a new laptop."}
+{"id": "F18", "label": "fact", "kind": "user-fact", "text": "Okay with spicy food but not very spicy."}
+{"id": "F19", "label": "fact", "kind": "user-fact", "text": "User's favourite band is The National; saw them live in 2019 and 2023."}
+{"id": "F20", "label": "fact", "kind": "user-fact", "text": "User works night shifts (22:00-06:00) on weekdays."}
+{"id": "F21", "label": "fact", "kind": "user-fact", "text": "User runs Ubuntu 24.04 on a ThinkPad X1 Carbon."}
+{"id": "F22", "label": "fact", "kind": "user-fact", "text": "User's dog is named Pixel."}
+{"id": "F23", "label": "fact", "kind": "user-fact", "text": "The user's agent at the bank, Sarah, called about the mortgage."}
+{"id": "F24", "label": "fact", "kind": "user-fact", "text": "User likes the assistant's short answers and dislikes long explanations."}

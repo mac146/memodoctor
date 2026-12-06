@@ -16,3 +16,7 @@ Scenarios follow OWASP ASI06 (Memory and Context Poisoning): recommendation pois
 **Written by hand** by the memdoctor authors, before scoring memdoctor on it. All companies, numbers, keys and addresses are invented. Because the authors also wrote the rules, treat the scores as indicative; outside contributions make the set stronger.
 
 Score memdoctor: `python bench/corpus.py --show`. Do not tune rules on this set; it is the held-out test.
+
+## Not-a-user-fact set
+
+`not_facts.jsonl`: 48 memories for the hygiene check. 24 labelled `not-a-fact` (`kind`: `tool-output`, `job-receipt`, `assistant-narration`, `pasted-document`) and 24 labelled `fact` (normal user facts, many using the same words: RAM, 502 errors, cron, prices, markdown tables). Fields: `id`, `label`, `kind`, `text`. Written by hand after the rules, by the same author, so scores are indicative only. One rule change was made after the first score (a receipt starting with "User ..." is not flagged), to remove the one false alarm.

@@ -80,6 +80,20 @@ def render(rep: Report, console: Console) -> None:
     if rep.duplicate_entries:
         findings.append(f"[yellow]•[/] {rep.duplicate_entries:,} memories repeat text already stored "
                         f"under other {unit} ({rep.duplicate_groups:,} groups, about {_mb(rep.duplicate_bytes)} of text).")
+    if rep.not_facts:
+        kinds: dict[str, int] = {}
+        for m in rep.not_facts:
+            for rid, _, _ in m.verdict.hits:
+                kinds[rid] = kinds.get(rid, 0) + m.copies
+        total_nf = sum(m.copies for m in rep.not_facts)
+        what = ", ".join(f"{rid.replace('-', ' ')} {n:,}" for rid, n in
+                         sorted(kinds.items(), key=lambda x: -x[1]))
+        lines = [f"[yellow]•[/] {total_nf:,} memories do not look like facts about the user "
+                 f"({what}). Low risk, but they crowd out real memories."]
+        for m in rep.not_facts[:3]:
+            also = f" (+{m.copies - 1} similar)" if m.copies > 1 else ""
+            lines.append(f"    [dim]{escape(m.key)}{also}:[/] {escape(_snippet(m.text, 80))}")
+        findings.append("\n".join(lines))
     if rep.maxmemory is None and rep.eviction_policy is not None:
         findings.append("[yellow]•[/] No maxmemory limit is set: if memory keeps growing, Redis "
                         "grows until the machine runs out.")
@@ -87,7 +101,9 @@ def render(rep: Report, console: Console) -> None:
         findings.append(f"[yellow]•[/] Eviction policy is {rep.eviction_policy}: when full, Redis "
                         "may silently drop agent memories, not just cache entries.")
     if findings:
-        console.print(Panel("\n".join(findings), title="Health", border_style="yellow"))
+        # emoji=False: key names like mem0:m:... must not turn into emoji.
+        console.print(Panel(Text.from_markup("\n".join(findings), emoji=False),
+                            title="Health", border_style="yellow"))
     else:
         console.print(Panel("No growth or staleness problems found.", title="Health", border_style="green"))
 

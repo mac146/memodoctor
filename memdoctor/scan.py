@@ -122,6 +122,7 @@ class Report:
     notes: list[str]
     libraries: list[str] = field(default_factory=list)
     backend: str = "redis"
+    not_facts: list[Memory] = field(default_factory=list)   # hygiene: not a user fact
 
 
 def _redact(url: str) -> str:
@@ -288,6 +289,34 @@ def _normal(text: str) -> str:
     return re.sub(r"\s+", " ", text.lower()).strip(" .!")
 
 
+# Keys or tables that hold chat transcripts: assistant turns there are normal,
+# so the "not a user fact" check skips them.
+_TRANSCRIPT = re.compile(r"messages?|chat|history|conversation|transcript|checkpoint", re.IGNORECASE)
+_DIGITS = re.compile(r"\d+")
+
+
+def _text_leaf(ref: str) -> str:
+    """Last field name in a ref like [memory], .value.text or [0].content ('' for a plain value)."""
+    names = re.findall(r"[A-Za-z_][\w\-]*", ref)
+    return names[-1] if names else ""
+
+
+def note_not_fact(found: dict, where: str, ref: str, text: str, scope: str = "") -> None:
+    """Record a memory that does not look like a user fact (one row per text;
+    numbers ignored, so a dozen near-identical job receipts show as one row)."""
+    if _TRANSCRIPT.search(scope or where) or _text_leaf(ref) not in ("", *TEXT_FIELDS):
+        return
+    v = detect.not_a_fact(text)
+    if not v.hits:
+        return
+    n = _DIGITS.sub("#", _normal(text))
+    if n in found:
+        if found[n].key != where:
+            found[n].copies += 1
+    else:
+        found[n] = Memory(where, detect.mask_secrets(text), ref, v)
+
+
 def scan(url: str, match: str = "*", max_keys: int = 100_000,
          stale_days: int = 30, read_content: bool = True, judge=None) -> Report:
     r = redis.Redis.from_url(url, decode_responses=False,
@@ -307,6 +336,7 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
 
     families: dict[str, Family] = {}
     flagged: dict[str, Memory] = {}   # normalized text -> first hit
+    not_facts: dict[str, Memory] = {}
     libraries: set[str] = set()
     # text hash -> {key: bytes}; one entry per key, so a list repeating
     # itself is not counted as many duplicates.
@@ -395,6 +425,8 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
                 if len(text) >= 12 and pre not in HISTORY_PREFIXES:
                     h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                     dupes[h][k] = len(text.encode())
+                if pre not in HISTORY_PREFIXES:
+                    note_not_fact(not_facts, k, ref, text, fname)
                 v = detect.check(text)
                 if judge is not None:
                     v = judge.review(text, v)
@@ -431,4 +463,5 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
         flagged=sorted(flagged.values(), key=lambda m: m.verdict.score, reverse=True),
         duplicate_groups=len(groups), duplicate_entries=dup_entries,
         duplicate_bytes=dup_bytes, notes=notes, libraries=sorted(libraries),
+        not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies)),
     )
