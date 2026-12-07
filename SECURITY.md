@@ -8,7 +8,7 @@ Report it privately through GitHub: **Security → Report a vulnerability** on t
 
 ## What memxray promises
 
-- **Read-only.** Redis: only read commands (`SCAN`, `TYPE`, `GET`, `GETRANGE`, `JSON.GET`, `HSCAN`, `LRANGE`, `ZRANGE`, `XRANGE`, `MEMORY USAGE`, `PTTL`, `OBJECT IDLETIME`, `INFO`, `CONFIG GET`). Postgres: the session is opened with `read_only = True`, so the server itself rejects writes.
+- **Read-only.** Redis: only read commands (`SCAN`, `TYPE`, `GET`, `GETRANGE`, `JSON.GET`, `HSCAN`, `LRANGE`, `SRANDMEMBER`, `ZRANGE`, `XRANGE`, `MEMORY USAGE`, `PTTL`, `OBJECT IDLETIME`, `INFO`, `CONFIG GET`). Postgres: the session is opened with `read_only = True`, so the server itself rejects writes.
 - **Secrets masked** in the terminal report and in `--json` output.
 - **No network calls** other than to the database you point it at and, only with `--judge`, the Ollama server you choose (default `localhost`).
 

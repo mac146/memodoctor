@@ -33,6 +33,10 @@ def _pct(a: int, b: int) -> str:
     return f"{100 * a / b:.0f}%" if b else "-"
 
 
+def _n(n: int, one: str, many: str) -> str:
+    return f"{n:,} {one if n == 1 else many}"
+
+
 def _snippet(text: str, n: int = 110) -> str:
     one = " ".join(text.split())
     # Show invisible characters instead of hiding them.
@@ -65,10 +69,10 @@ def render(rep: Report, console: Console, findings: list | None = None,
     t.add_column("no expiry" if pg else "no TTL", justify="right")
     t.add_column(f"older than {rep.stale_days}d", justify="right")
     for f in rep.families[:12]:
-        no_ttl = _pct(f.no_ttl, f.keys)
+        no_ttl = f"via {f.expires_with}" if f.expires_with else _pct(f.no_ttl, f.keys)
         stale = _pct(f.stale, f.keys)
         t.add_row(Text(f.name), f"{f.keys:,}", _mb(f.bytes), _pct(f.bytes, total),
-                  Text(no_ttl, style="yellow" if f.no_ttl == f.keys else ""),
+                  Text(no_ttl, style="yellow" if f.no_ttl == f.keys and not f.expires_with else ""),
                   Text(stale, style="yellow" if f.stale else ""))
     if len(rep.families) > 12:
         t.caption = f"+ {len(rep.families) - 12} smaller {'tables' if pg else 'families'}"
@@ -119,6 +123,29 @@ def render(rep: Report, console: Console, findings: list | None = None,
         for f in sorted(nf, key=lambda f: (f.severity != "medium", -f.copies))[:3]:
             also = f" (+{f.copies - 1} similar)" if f.copies > 1 else ""
             lines.append(f"    [dim]{escape(f.location)}{also}:[/] {escape(_snippet(f.memory.text, 80))}")
+    orph = by_rule.get("MX-H007", [])
+    if orph:
+        lines.append(f"[yellow]•[/] {tag('MX-H007', 'medium')} {sum(f.details['entries'] for f in orph):,} "
+                     f"{unit} ({_mb(sum(f.details['bytes'] for f in orph))}) of LangGraph checkpoints and writes "
+                     f"belong to {len(orph):,} thread{'s' if len(orph) != 1 else ''} that no longer exist "
+                     f"({'no checkpoints row' if pg else 'no checkpoint_latest pointer'}). Nothing will remove them.")
+        for f in sorted(orph, key=lambda f: -f.details["bytes"])[:5]:
+            lines.append(f"    [dim]thread {escape(repr(f.details['thread_id']))}: {f.details['entries']:,} {unit}, "
+                         f"{_mb(f.details['bytes'])}[/]")
+        if len(orph) > 5:
+            lines.append(f"    [dim]+ {len(orph) - 5} more threads (use --json for all)[/]")
+    for f in by_rule.get("MX-H008", []):
+        lines.append(f"[yellow]•[/] {tag('MX-H008', f.severity)} [bold]{escape(f.location)}[/]: "
+                     f"{escape(f.message)}.")
+    near = by_rule.get("MX-H009", [])
+    if near:
+        lines.append(f"[yellow]•[/] {tag('MX-H009', 'low')} {_n(sum(f.details['near_duplicates'] for f in near), 'memory says', 'memories say')} "
+                     f"the same as another memory of the same owner in other words "
+                     f"(in {', '.join(escape(f.location) for f in near[:3])}"
+                     f"{f' and {len(near) - 3} more' if len(near) > 3 else ''}).")
+        for f in near[:2]:
+            for ex in rep.near_duplicate_examples.get(f.location, [])[:1]:
+                lines.append(f"    [dim]\"{escape(_snippet(ex[1], 60))}\" ~ \"{escape(_snippet(ex[3], 60))}\"[/]")
     for rid in ("MX-H005", "MX-H006"):
         for f in by_rule.get(rid, []):
             lines.append(f"[yellow]•[/] {tag(rid, f.severity)} {escape(f.message[0].upper() + f.message[1:])}.")

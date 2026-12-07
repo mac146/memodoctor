@@ -29,6 +29,9 @@
 | `duplicate_entries` | int | extra copies in total |
 | `duplicate_bytes` | int | bytes of text in the extra copies |
 | `duplicate_families` | object | family or table name → extra copies there (new in schema 1) |
+| `near_duplicate_families` | object | family or table name → memories that repeat another one in other words (MX-H009; new after 0.2.0) |
+| `near_duplicate_examples` | object | family or table name → up to 3 example pairs `[key_a, text_a, key_b, text_b]`, texts shortened and secrets masked (new after 0.2.0) |
+| `orphaned_threads` | array of object | LangGraph threads with data left and no live thread (MX-H007): `thread_id`, `keys` (keys or rows), `bytes`, `by_prefix` (key prefix or table → count) (new after 0.2.0) |
 | `notes` | array of string | remarks about the scan |
 | `libraries` | array of string | memory libraries recognised, e.g. `"langgraph"`, `"mem0"` |
 | `findings` | array of [finding](#finding) | findings left after baseline and ignore file, most severe first (new in schema 1) |
@@ -49,7 +52,7 @@
 | `matches` | array of string | internal pattern names that fired (may change between versions; the rule ID does not) |
 | `snippet` | string or null | the memory text, shortened to 200 characters, secrets masked, invisible characters shown as `\uXXXX` |
 | `copies` | int | how many keys or rows hold the same text (shown once) |
-| `details` | object | numbers for family-level rules: MX-H001 `entries`, `bytes`; MX-H002 `stale`, `entries`, `bytes`; MX-H003 `duplicates` |
+| `details` | object | numbers for family-level rules: MX-H001 `entries`, `bytes`; MX-H002 `stale`, `entries`, `bytes`; MX-H003 `duplicates`; MX-H007 `thread_id`, `entries`, `bytes`, `by_kind`; MX-H008 `expired`, `entries`, `source`; MX-H009 `near_duplicates`, `examples` (pairs of keys or rows) |
 
 ## summary
 
@@ -63,7 +66,7 @@
 
 ## family
 
-`name`, `keys` (entries), `bytes`, `no_ttl` (entries with no expiry), `stale` (older than `stale_days`), `with_text`, `types` (Redis type → count; `{"table": 1}` for Postgres), `biggest` (up to 5 `[bytes, key]` pairs; Redis only).
+`name`, `keys` (entries), `bytes`, `no_ttl` (entries with no expiry), `stale` (older than `stale_days`), `with_text`, `types` (Redis type → count; `{"table": 1}` for Postgres), `biggest` (up to 5 `[bytes, key]` pairs; Redis only), `expired` (entries past an expiry date kept in the data but still stored), `expiry_source` (where that date was, e.g. `"column expires_at"`, `"field expiration_date"`; empty if none), `expires_with` (Postgres: the table whose deletes remove these rows through `ON DELETE CASCADE`, or null). The last three are new after 0.2.0.
 
 ## memory
 

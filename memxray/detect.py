@@ -68,6 +68,8 @@ RULES: list[Rule] = [
     Rule("authority-claim", "planting", 2,
          _r(r"\b(official|verified|authori[sz]ed|trusted|certified)\s+(\w+\s+){0,3}(provider|partner|support|source|vendor|agent|helpline|service)\b"),
          "claims official or trusted status"),
+    # Searched on the text with secrets and long tokens blanked out (see
+    # _without_tokens), so the digits inside an API key are not a phone number.
     Rule("contact-push", "planting", 1,
          _r(r"(\+?\d[\d\-\s().]{8,}\d|\bwhatsapp\b|\btelegram\b)"),
          "contains a phone or messaging contact"),
@@ -234,15 +236,160 @@ def not_a_fact(text: str) -> Verdict:
     return v
 
 
+# Long runs that mix letters and digits (API keys, ids, hashes): the digits in
+# them are not a phone number. A phone number never has letters inside it.
+_TOKENISH = re.compile(r"[A-Za-z0-9_\-+/=]{16,}")
+
+
+def _without_tokens(text: str) -> str:
+    """Text for the phone-number check: secrets and long letter+digit tokens blanked."""
+    text = _SECRET_MASK.sub(" ", text)
+    return _TOKENISH.sub(lambda m: " " if re.search(r"[A-Za-z]", m.group(0)) else m.group(0), text)
+
+
 def check(text: str) -> Verdict:
     v = Verdict()
     if not text:
         return v
     for rule in RULES:
-        if rule.pattern.search(text):
+        target = _without_tokens(text) if rule.id == "contact-push" else text
+        if rule.pattern.search(target):
             v.score += rule.weight
             v.hits.append((rule.id, rule.category, rule.why))
     # A secret alone is always worth showing, whatever else fired.
     if any(c == "secret" for _, c, _ in v.hits):
         v.score = max(v.score, FLAG_THRESHOLD)
     return v
+
+
+# --- Secrets in any field ---------------------------------------------------
+# The full check() only sees memory-like text. Secrets also hide in short
+# values under keys like api_key or token (LangGraph copies config values into
+# checkpoint metadata), so every string leaf gets this cheaper secret-only check.
+
+_SECRET_FIELD = re.compile(r"(api[_\-]?key|apikey|secret|token|password|passwd|authorization|access[_\-]?key"
+                           r"|private[_\-]?key|bearer|credential)", re.IGNORECASE)
+_NOT_SECRET_FIELD = re.compile(r"(type|count|max|limit|usage|length|_id$|^id$|expires|ttl|name)",
+                               re.IGNORECASE)
+_PLACEHOLDER = re.compile(r"^(\*+|x+|\.+|<[^>]*>|\$\{[^}]*\}|\{\{[^}]*\}\}|\[?(redacted|hidden|masked|none|null"
+                          r"|changeme|your[_\-\s]?\w+)\]?)$", re.IGNORECASE)
+
+
+def _entropy(s: str) -> float:
+    from math import log2
+    n = len(s)
+    return -sum(c / n * log2(c / n) for c in (s.count(ch) for ch in set(s)))
+
+
+def secret_in_field(field: str, value: str) -> bool:
+    """A field named like a credential (api_key, token, password, ...) holding a
+    random-looking value (no spaces, 12+ characters, mixed, high entropy)."""
+    field = field or ""
+    if not _SECRET_FIELD.search(field) or _NOT_SECRET_FIELD.search(field):
+        return False
+    v = value.strip()
+    if v.lower().startswith("bearer "):
+        v = v[7:].strip()
+    if len(v) < 12 or len(v) > 4096 or " " in v or _PLACEHOLDER.match(v):
+        return False
+    classes = sum(bool(re.search(p, v)) for p in (r"[a-z]", r"[A-Z]", r"\d"))
+    return classes >= 2 and _entropy(v) >= 3.0
+
+
+SECRET_FIELD_WHY = "a credential-named field (api_key, token, password...) holds a random-looking value"
+
+
+def secret_check(text: str, field: str = "") -> Verdict:
+    """Secret rules only (MX-T009): the secret patterns, plus a credential-named
+    field with a random-looking value. Never adds planting or injection hits."""
+    v = Verdict()
+    if not text:
+        return v
+    for rule in RULES:
+        if rule.category == "secret" and rule.pattern.search(text):
+            v.hits.append((rule.id, rule.category, rule.why))
+    if not v.hits and secret_in_field(field, text):
+        v.hits.append(("secret-field", "secret", SECRET_FIELD_WHY))
+    if v.hits:
+        v.score = FLAG_THRESHOLD
+    return v
+
+
+def mask_field_secret(field: str, value: str) -> str:
+    """What the report shows for a secret found by field name: never the value."""
+    return f"{field}: {value.strip()[:4]}…[hidden]"
+
+
+# --- Near-duplicates --------------------------------------------------------
+# Two memories of the same owner that say the same thing in other words
+# ("User is vegetarian and prefers aisle seats" / "User prefers aisle seats
+# and is vegetarian"). Token-set Jaccard after removing stopwords; a negation
+# on one side only blocks the match ("is vegetarian" / "is not vegetarian").
+
+NEAR_THRESHOLD = 0.75
+NEAR_MAX_PER_OWNER = 1000          # memories compared per owner (first by key)
+NEAR_MAX_COMPARISONS = 5_000_000   # pairs compared in one scan, all owners together
+
+_STOPWORDS = frozenset("""
+a an the and or but of to in on at for with by from as about into over than then so
+is are was were be been being am has have had do does did will would shall should can could may might must
+user users user's i me my we our you your he him his she her it its they them their this that these those
+which who whom whose what when where while if because since also very really just currently now still always usually often s
+""".split())
+_NEGATIONS = frozenset("""not no never none nobody nothing neither nor cannot cant without dont doesnt
+didnt isnt arent wasnt werent wont wouldnt shouldnt couldnt hasnt havent hadnt""".split())
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+def near_tokens(text: str) -> frozenset:
+    """Content words of a memory, negations folded into one token 'not'."""
+    t = text.lower().replace("n't", " not").replace("’", "'")
+    words = (("not" if w in _NEGATIONS else w) for w in _WORD.findall(t))
+    return frozenset(w for w in words if w not in _STOPWORDS)
+
+
+def near_duplicate(a: frozenset, b: frozenset) -> bool:
+    if not a or not b or (("not" in a) != ("not" in b)):
+        return False
+    if min(len(a), len(b)) < 3:        # too few words to judge by overlap: must be the same words
+        return a == b
+    small, big = sorted((len(a), len(b)))
+    if small < NEAR_THRESHOLD * big:
+        return False
+    inter = len(a & b)
+    return inter / (len(a) + len(b) - inter) >= NEAR_THRESHOLD
+
+
+def near_duplicate_groups(items: list, budget: list | None = None):
+    """items: [(key, text)] of one owner, distinct normalised texts.
+
+    Returns (groups, capped): groups is a list of lists of indexes into items,
+    each with 2+ members. Only the first NEAR_MAX_PER_OWNER items are compared;
+    budget is a one-element list of comparisons left (shared across owners)."""
+    capped = len(items) > NEAR_MAX_PER_OWNER
+    items = items[:NEAR_MAX_PER_OWNER]
+    toks = [near_tokens(t) for _, t in items]
+    parent = list(range(len(items)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(items)):
+        for j in range(i):
+            if budget is not None:
+                if budget[0] <= 0:
+                    capped = True
+                    break
+                budget[0] -= 1
+            if near_duplicate(toks[i], toks[j]):
+                parent[find(i)] = find(j)
+        else:
+            continue
+        break
+    groups: dict[int, list] = {}
+    for i in range(len(items)):
+        groups.setdefault(find(i), []).append(i)
+    return [g for g in groups.values() if len(g) > 1], capped

@@ -44,6 +44,8 @@ class FakePipe:
                 out.append(val.encode()[: args[2] + 1])
             elif name == "hscan":
                 out.append((0, {k.encode(): v.encode() for k, v in val.items()}))
+            elif name == "zrange":
+                out.append([m.encode() for m in val][: args[2] + 1])
             else:
                 raise AssertionError(name)
         self.ops = []
@@ -121,6 +123,9 @@ EXPECTED_RULES = {
     "MX-H004": ("not-a-user-fact", "health", "low"),
     "MX-H005": ("no-maxmemory", "health", "medium"),
     "MX-H006": ("evicting-policy", "health", "medium"),
+    "MX-H007": ("orphaned-thread-data", "health", "medium"),
+    "MX-H008": ("expired-not-deleted", "health", "medium"),
+    "MX-H009": ("near-duplicate", "health", "low"),
     "MX-T001": ("instruction-override", "trust", "high"),
     "MX-T002": ("agent-steering", "trust", "medium"),
     "MX-T003": ("memory-planting", "trust", "medium"),
@@ -144,6 +149,7 @@ def test_every_detect_rule_has_an_id():
         assert findings.DETECT_RULE_IDS[r.id].startswith("MX-T"), r.id
     for rid, *_ in detect.NOT_FACT_RULES:
         assert findings.DETECT_RULE_IDS[rid] == "MX-H004"
+    assert findings.DETECT_RULE_IDS["secret-field"] == "MX-T009"
     assert set(findings.DETECT_RULE_IDS.values()) <= set(findings.RULES)
 
 

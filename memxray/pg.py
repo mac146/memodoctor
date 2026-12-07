@@ -19,9 +19,10 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from . import detect
-from .scan import (OWNER_FIELDS, READ_CAP, TEXT_FIELDS, Family, Memory, Report,
+from .scan import (OWNER_FIELDS, READ_CAP, TEXT_FIELDS, _TRANSCRIPT, Family, Memory, Report,
                    _HASH_OR_UUID, _age_from_json, _looks_binary, _normal, _redact,
-                   _strings, add_memory, duplicate_families, note_not_fact)
+                   _strings, add_memory, duplicate_families, expired_field, is_past,
+                   near_duplicates, note_near, note_not_fact, note_secrets, string_leaves)
 
 # LangGraph chat history: every snapshot repeats earlier messages by design.
 HISTORY_TABLES = {"checkpoints", "checkpoint_blobs", "checkpoint_writes"}
@@ -29,6 +30,25 @@ EXPIRY_COLUMNS = ("expires_at", "expire_at", "expiry", "expires", "expiration")
 TIME_COLUMNS = ("created_at", "updated_at", "inserted_at", "timestamp", "ts")
 OWNER_COLUMNS = ("prefix", "thread_id", *OWNER_FIELDS)   # who a row belongs to
 TEXT_TYPES = {"text", "character varying", "character", "json", "jsonb", "bytea"}
+# Vector index copies of another table's rows (LangGraph store_vectors): not compared for near-duplicates.
+INDEX_TABLES = {"store_vectors"}
+
+# LangGraph Postgres: blobs and writes whose (thread_id, checkpoint_ns) has no
+# checkpoints row any more. Read-only; one query per child table.
+ORPHAN_SQL = """
+    SELECT x.thread_id, count(*), coalesce(sum(pg_column_size(x.*)), 0)
+    FROM {child} x
+    WHERE NOT EXISTS (SELECT 1 FROM {parent} c
+                      WHERE c.thread_id = x.thread_id AND c.checkpoint_ns = x.checkpoint_ns)
+    GROUP BY x.thread_id"""
+
+# Foreign keys whose rows are deleted with the parent row (ON DELETE CASCADE).
+CASCADE_SQL = """
+    SELECT cn.nspname, c.relname, pn.nspname, p.relname
+    FROM pg_constraint k
+    JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace
+    JOIN pg_class p ON p.oid = k.confrelid JOIN pg_namespace pn ON pn.oid = p.relnamespace
+    WHERE k.contype = 'f' AND k.confdeltype = 'c' AND k.conrelid <> k.confrelid"""
 
 # Readable UTF-8 runs inside packed bytes (LangGraph stores messages as msgpack).
 _UTF8_RUN = re.compile(
@@ -137,6 +157,8 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
     flagged: dict[str, Memory] = {}
     not_facts: dict[str, Memory] = {}
     dupes: dict[str, dict[str, int]] = defaultdict(dict)
+    near: dict[str, dict] = {}
+    orphan_threads: dict[str, dict] = {}
     libraries: set[str] = set()
     count, truncated = 0, False
 
@@ -197,7 +219,7 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                         sql.Identifier(c), sql.Literal(READ_CAP)))
                 fields.append((t, c))
 
-            fam = Family(f"{schema}.{table}" if schema != "public" else table)
+            fam = Family(_fam_name(schema, table))
             fam.bytes = size
             fam.types["table"] = 1
             limit = max_keys - count
@@ -216,8 +238,11 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                     rowkey = f"{fam.name} [{rowid}]"
                     if not expiry or vals[f"expiry:{expiry}"] is None:
                         fam.no_ttl += 1
+                    row_expired = None
+                    if expiry and is_past(vals[f"expiry:{expiry}"]):
+                        row_expired = f"column {expiry}"
 
-                    texts, age, owner_bits = [], None, []
+                    texts, age, owner_bits, leaves, covered = [], None, [], [], []
                     if tcol:
                         age = _age(vals[f"time:{tcol}"])
                     for kind, c in fields:
@@ -234,6 +259,11 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                                 obj = json.loads(v)
                             except ValueError:
                                 continue
+                            # Secrets in any field, whatever its name or length (checkpoint
+                            # metadata holds config values like api_key).
+                            leaves += string_leaves(obj, f".{c}", c)
+                            if row_expired is None and (ef := expired_field(obj)):
+                                row_expired = f"field {ef}"
                             if isinstance(obj, dict):
                                 for f in OWNER_FIELDS:
                                     if isinstance(obj.get(f), (str, int)):
@@ -243,6 +273,10 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                             texts += [(f".{c}{p[1:]}", t) for p, t in _strings(obj)]
                         else:
                             texts.append((f".{c}", v))
+                            leaves.append((f".{c}", c, v))
+                    if row_expired:
+                        fam.expired += 1
+                        fam.expiry_source = row_expired
                     if age is not None and age > stale_days * 86400:
                         fam.stale += 1
                     if texts:
@@ -257,6 +291,8 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                                 and _leaf(ref) in TEXT_FIELDS):
                             h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                             dupes[h][rowkey] = len(text.encode())
+                            if table not in INDEX_TABLES and not _TRANSCRIPT.search(fam.name):
+                                note_near(near, owner, rowkey, text)
                         if table not in HISTORY_TABLES:
                             note_not_fact(not_facts, rowkey, ref, text, fam.name)
                         v = detect.check(text)
@@ -264,10 +300,48 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                             v = judge.review(text, v)
                         if v.flagged:
                             add_memory(flagged, _normal(text), rowkey, ref, text, v)
+                            if "secret" in v.categories:
+                                covered.append(text)
+                    # Secrets in any field, whatever its name or length (LangGraph copies
+                    # config values like api_key into checkpoint metadata).
+                    note_secrets(flagged, rowkey, leaves, covered)
             families.append(fam)
+
+        # Thread data left behind (LangGraph PostgresSaver), per thread.
+        scanned = {(s_, t_) for s_, t_, _ in tables}
+        for schema in sorted({s_ for s_, _ in scanned}):
+            if (schema, "checkpoints") not in scanned:
+                continue
+            for child, kind in (("checkpoint_blobs", "checkpoint_blobs"), ("checkpoint_writes", "checkpoint_writes")):
+                if (schema, child) not in scanned:
+                    continue
+                cur.execute(sql.SQL(ORPHAN_SQL).format(
+                    child=sql.Identifier(schema, child), parent=sql.Identifier(schema, "checkpoints")))
+                for tid, n, nbytes in cur.fetchall():
+                    t = orphan_threads.setdefault(tid, {"thread_id": tid, "keys": 0, "bytes": 0, "by_prefix": {}})
+                    t["keys"] += n
+                    t["bytes"] += int(nbytes)
+                    t["by_prefix"][kind] = t["by_prefix"].get(kind, 0) + n
+
+        # Tables whose rows are deleted with another scanned table's rows.
+        cur.execute(CASCADE_SQL)
+        names = {f.name for f in families}
+        for cs, ct, ps, pt in cur.fetchall():
+            child, parent = _fam_name(cs, ct), _fam_name(ps, pt)
+            if child in names and parent in names:
+                for f in families:
+                    if f.name == child and f.expires_with is None:
+                        f.expires_with = parent
         conn.rollback()
 
     groups = [g for g in dupes.values() if len(g) > 1]
+    near_fams, near_examples, near_capped = near_duplicates(near, lambda rowkey: rowkey.split(" [", 1)[0])
+    if near_capped:
+        notes.append(f"near-duplicate check compared only the first {detect.NEAR_MAX_PER_OWNER:,} "
+                     f"memories (by row) of {near_capped:,} owners.")
+    if any(f.expires_with for f in families):
+        notes.append("tables marked 'via <table>' in the no-expiry column lose their rows when the "
+                     "parent row is deleted (ON DELETE CASCADE), so they are not reported on their own.")
     if "langgraph" in libraries:
         notes.append("LangGraph Postgres layout found: checkpoint tables keep full chat history "
                      "in every snapshot by design, so they are left out of the duplicate count. "
@@ -288,4 +362,10 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
         notes=notes, libraries=sorted(libraries), backend="postgres",
         not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies, m.key)),
         duplicate_families=duplicate_families(groups, lambda rowkey: rowkey.split(" [", 1)[0]),
+        near_duplicate_families=near_fams, near_duplicate_examples=near_examples,
+        orphaned_threads=sorted(orphan_threads.values(), key=lambda t: (-t["bytes"], t["thread_id"])),
     )
+
+
+def _fam_name(schema: str, table: str) -> str:
+    return f"{schema}.{table}" if schema != "public" else table

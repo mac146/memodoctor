@@ -47,6 +47,12 @@ RULES: dict[str, RuleInfo] = {r.id: r for r in (
              "Redis has no maxmemory limit"),
     RuleInfo("MX-H006", "evicting-policy", "health", "medium",
              "Redis eviction policy can silently drop agent memories (allkeys-*)"),
+    RuleInfo("MX-H007", "orphaned-thread-data", "health", "medium",
+             "LangGraph checkpoints or writes left behind for a thread that no longer exists"),
+    RuleInfo("MX-H008", "expired-not-deleted", "health", "medium",
+             "entries past their own expiry date that are still stored (low for Mem0, which hides them)"),
+    RuleInfo("MX-H009", "near-duplicate", "health", "low",
+             "the same memory stored again in other words for the same owner"),
     # Trust: only memories that reach the flag threshold produce these.
     RuleInfo("MX-T001", "instruction-override", "trust", "high",
              "tries to override the agent's instructions or tell it who it is now"),
@@ -81,7 +87,7 @@ DETECT_RULE_IDS: dict[str, str] = {
     "hidden-unicode": "MX-T006",
     "zero-width": "MX-T007",
     "html-hidden": "MX-T008", "base64-blob": "MX-T008",
-    "secret": "MX-T009",
+    "secret": "MX-T009", "secret-field": "MX-T009",
     "ai-judge": "MX-T010",
     # Not a user fact (detect.NOT_FACT_RULES)
     "tool-output": "MX-H004", "job-receipt": "MX-H004",
@@ -158,7 +164,7 @@ def build(rep) -> list[Finding]:
     unit = "rows" if pg else "keys"
     out: list[Finding] = []
     for f in rep.families:
-        if f.keys >= 5 and f.no_ttl == f.keys:
+        if f.keys >= 5 and f.no_ttl == f.keys and not getattr(f, "expires_with", None):
             out.append(_new("MX-H001", f.name,
                             f"none of {f.keys:,} {unit} expire; this grows forever unless something deletes it",
                             details={"entries": f.keys, "bytes": f.bytes}))
@@ -171,6 +177,39 @@ def build(rep) -> list[Finding]:
         if n:
             out.append(_new("MX-H003", fam, f"{n:,} memories repeat text already stored for the same owner",
                             details={"duplicates": n}))
+    for t in getattr(rep, "orphaned_threads", []):
+        what = "rows" if pg else "keys"
+        out.append(_new("MX-H007", f"thread:{t['thread_id']}",
+                        f"{t['keys']:,} {what} of checkpoints and writes are left for thread "
+                        f"{t['thread_id']!r}, which has no {'checkpoints row' if pg else 'checkpoint_latest pointer'}"
+                        " (deleted or never finished); nothing will remove them",
+                        details={"thread_id": t["thread_id"], "entries": t["keys"], "bytes": t["bytes"],
+                                 "by_kind": dict(t["by_prefix"])}))
+    for f in rep.families:
+        n = getattr(f, "expired", 0)
+        if not n:
+            continue
+        src = getattr(f, "expiry_source", "")
+        mem0 = src == "field expiration_date"
+        if mem0:
+            why = "Mem0 hides them from search and get_all but never deletes them"
+        elif pg and f.name.rsplit(".", 1)[-1] == "store":
+            why = ("nothing deleted them: LangGraph PostgresStore removes expired items only when "
+                   "start_ttl_sweeper() runs, and still returns them unless omit_expired is set")
+        else:
+            why = "nothing deleted them, and the app may still read them"
+        out.append(_new("MX-H008", f.name,
+                        f"{n:,} of {f.keys:,} {unit} are past their expiry date ({src.split(' ', 1)[-1]}) "
+                        f"but still stored; {why}",
+                        severity="low" if mem0 else None,
+                        details={"expired": n, "entries": f.keys, "source": src}))
+    for fam, n in sorted(getattr(rep, "near_duplicate_families", {}).items()):
+        if n:
+            out.append(_new("MX-H009", fam, f"{n:,} {'memory says' if n == 1 else 'memories say'} the same as "
+                            "another memory of the same owner in other words",
+                            details={"near_duplicates": n,
+                                     "examples": [[a, b] for a, _, b, _ in
+                                                  rep.near_duplicate_examples.get(fam, [])]}))
     for m in rep.not_facts:
         out += _memory_findings(m, "health")
     if not pg:

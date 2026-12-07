@@ -1,7 +1,7 @@
 """Read-only scan of a Redis instance holding AI agent memory.
 
-Only read commands are sent: SCAN, TYPE, MEMORY USAGE, PTTL, OBJECT IDLETIME,
-GET, HGETALL, LRANGE, SMEMBERS, ZRANGE, XRANGE, JSON.GET.
+Only read commands are sent: INFO, CONFIG GET, SCAN, TYPE, MEMORY USAGE, PTTL,
+OBJECT IDLETIME, GETRANGE, HSCAN, LRANGE, SRANDMEMBER, ZRANGE, XRANGE, JSON.GET.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import redis
 
@@ -56,10 +56,16 @@ KNOWN_PREFIXES = {
     "checkpoint": "langgraph", "checkpoint_write": "langgraph",
     "checkpoint_latest": "langgraph", "checkpoint_blob": "langgraph",
     "write_keys_zset": "langgraph", "store": "langgraph", "store_vectors": "langgraph",
+    "write_registry": "langgraph",   # shallow saver: write_registry:<thread>:<ns>:shallow
 }
 # Keys that hold full chat history again in every snapshot, by design:
 # repeated text there is not waste, so skip it in the duplicate count.
-HISTORY_PREFIXES = {"checkpoint", "checkpoint_write", "checkpoint_blob"}
+HISTORY_PREFIXES = {"checkpoint", "checkpoint_write", "checkpoint_blob", "write_registry"}
+# Copies of other memories (LangGraph's vector index of the store): not
+# memories of their own, so they are left out of the near-duplicate check.
+INDEX_PREFIXES = {"store_vectors"}
+# Expiry dates kept inside a value (Mem0 keeps expiration_date in its payload).
+EXPIRY_FIELDS = ("expiration_date", "expires_at", "expire_at", "expiry", "expires", "expiration")
 
 
 def _prefix(key: str) -> str:
@@ -103,6 +109,9 @@ class Family:
     with_text: int = 0
     types: dict = field(default_factory=dict)  # plain dict: asdict() fails on defaultdict before Python 3.12
     biggest: list = field(default_factory=list)   # (bytes, key)
+    expired: int = 0           # past an expiry date kept in the data, but still stored
+    expiry_source: str = ""    # where that date was: "column expires_at", "field expiration_date"
+    expires_with: str | None = None   # Postgres: rows go with this table (ON DELETE CASCADE)
 
 
 @dataclass
@@ -125,6 +134,9 @@ class Report:
     backend: str = "redis"
     not_facts: list[Memory] = field(default_factory=list)   # hygiene: not a user fact
     duplicate_families: dict = field(default_factory=dict)  # family/table -> extra copies
+    near_duplicate_families: dict = field(default_factory=dict)  # family/table -> near-duplicate memories
+    near_duplicate_examples: dict = field(default_factory=dict)  # family/table -> up to 3 example pairs
+    orphaned_threads: list = field(default_factory=list)    # LangGraph thread data with no live thread
 
 
 def _redact(url: str) -> str:
@@ -339,6 +351,229 @@ def note_not_fact(found: dict, where: str, ref: str, text: str, scope: str = "")
     add_memory(found, _DIGITS.sub("#", _normal(text)), where, ref, text, v)
 
 
+def is_past(v, now: float | None = None) -> bool:
+    """Is this expiry value (datetime, date, ISO string, YYYY-MM-DD or epoch) in the past?
+    A bare date counts as expired from the next day on (Mem0's rule)."""
+    now = time.time() if now is None else now
+    today = datetime.fromtimestamp(now, timezone.utc).date()
+    if v is None or isinstance(v, bool):
+        return False
+    if isinstance(v, datetime):
+        return (v if v.tzinfo else v.replace(tzinfo=timezone.utc)).timestamp() < now
+    if isinstance(v, date):
+        return v < today
+    if isinstance(v, (int, float)):
+        return v > 1e9 and _epoch_seconds(v) < now     # small numbers are durations, not dates
+    if isinstance(v, str):
+        s = v.strip()
+        try:
+            if len(s) == 10:
+                return date.fromisoformat(s) < today
+            return is_past(datetime.fromisoformat(s.replace("Z", "+00:00")), now)
+        except ValueError:
+            return False
+    return False
+
+
+def _sub(v):
+    if isinstance(v, str) and v[:1] == "{":
+        try:
+            return json.loads(v)
+        except ValueError:
+            return None
+    return v
+
+
+def expired_field(obj, now: float | None = None) -> str | None:
+    """Name of an expiry field in this JSON value (or its metadata/payload) that is in the past."""
+    if not isinstance(obj, dict):
+        return None
+    for o in (obj, _sub(obj.get("metadata")), _sub(obj.get("payload"))):
+        if isinstance(o, dict):
+            for f in EXPIRY_FIELDS:
+                if f in o and is_past(o[f], now):
+                    return f
+    return None
+
+
+LEAF_CAP = 2000   # string leaves checked for secrets per value
+
+
+def string_leaves(obj, path: str = "", field_name: str = "", out=None, depth: int = 0):
+    """Every string in decoded JSON as (path, field name, text), also inside
+    JSON kept as a string (LangGraph keeps checkpoint metadata that way)."""
+    out = [] if out is None else out
+    if len(out) >= LEAF_CAP or depth > 20:
+        return out
+    if isinstance(obj, str):
+        inner = _sub(obj.strip()) if obj.lstrip()[:1] == "{" else None
+        if isinstance(inner, dict):
+            string_leaves(inner, path, field_name, out, depth + 1)
+        else:
+            out.append((path, field_name, obj))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            string_leaves(v, f"{path}.{k}", str(k), out, depth + 1)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj[:COLLECTION_CAP]):
+            string_leaves(v, f"{path}[{i}]", field_name, out, depth + 1)
+    return out
+
+
+def note_secrets(found: dict, where: str, leaves, covered=()) -> None:
+    """Secret-only check (MX-T009) on every string leaf, whatever its key or
+    length. covered: texts of this key or row already flagged for a secret by
+    the full check (a leaf inside one of them is not reported twice). Never
+    copies the secret into the report."""
+    for ref, fname, text in leaves:
+        if len(text) < 12 or any(text in c for c in covered):
+            continue
+        v = detect.secret_check(text, fname)
+        if not v.flagged:
+            continue
+        shown = detect.mask_field_secret(fname, text) if v.hits[0][0] == "secret-field" else text
+        add_memory(found, _normal(text), where, ref, shown, v)
+
+
+NEAR_MAX_LEN = 500   # longer texts are documents, not memories: not compared
+
+
+def note_near(near: dict, owner: str, where: str, text: str) -> None:
+    """Remember a memory-style text for the near-duplicate check."""
+    if not 12 <= len(text) <= NEAR_MAX_LEN or " " not in text.strip():
+        return   # too short, a document, or a single token (an id or key name)
+    n = _normal(text)
+    texts = near.setdefault(owner, {})
+    if n not in texts or where < texts[n][0]:
+        texts[n] = (where, text)
+
+
+def near_duplicates(near: dict, family) -> tuple[dict, dict, int]:
+    """(near-duplicates per family, up to 3 example pairs per family, owners capped)."""
+    counts: dict[str, int] = defaultdict(int)
+    examples: dict[str, list] = defaultdict(list)
+    budget = [detect.NEAR_MAX_COMPARISONS]
+    capped = 0
+    for owner in sorted(near):
+        items = sorted(near[owner].values())
+        if len(items) < 2:
+            continue
+        groups, cut = detect.near_duplicate_groups(items, budget)
+        capped += cut
+        for g in groups:
+            g = sorted(g)
+            fam = family(items[g[0]][0])
+            counts[fam] += len(g) - 1
+            if len(examples[fam]) < 3:
+                (ka, ta), (kb, tb) = items[g[0]], items[g[1]]
+                examples[fam].append([ka, _short(ta), kb, _short(tb)])
+    return dict(counts), dict(examples), capped
+
+
+def _short(text: str, n: int = 120) -> str:
+    one = " ".join(detect.mask_secrets(text).split())
+    return one if len(one) <= n else one[: n - 1] + "…"
+
+
+# --- LangGraph Redis: thread data whose thread is gone -------------------
+# Layout of langgraph-checkpoint-redis 0.6.x (read from its source, checked
+# against real keys 2026-12-07). T = thread id, NS = namespace ("__empty__"
+# for the root graph; "node:task-id" for a subgraph; either may contain ":"):
+#   checkpoint_latest:T:NS            pointer to the newest checkpoint (one per thread+namespace)
+#   checkpoint:T:NS:CHECKPOINT_ID     a checkpoint (JSON)
+#   checkpoint_write:T:NS:CID:TASK:IDX  a pending write (JSON)
+#   write_keys_zset:T:NS:CID          registry of a checkpoint's writes
+#   checkpoint_blob:T:NS:CHANNEL:VER  older versions only
+# The shallow savers keep one checkpoint per thread+namespace and no pointer:
+#   checkpoint:T:NS (NS is "" for the root, not "__empty__"), write_registry:T:NS:shallow.
+# delete_thread() removes the pointer; anything left without one is an orphan.
+
+_CHECKPOINT_ID = re.compile(r"^1[0-9a-f]{7}-[0-9a-f]{4}-[16][0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_JSON_FIELD = {f: re.compile(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % f)
+               for f in ("thread_id", "checkpoint_ns", "checkpoint_id")}
+_INT_SEGMENT = re.compile(r"^-?\d+$")
+THREAD_DATA_PREFIXES = {"checkpoint", "checkpoint_write", "write_keys_zset", "checkpoint_blob"}
+POINTER_KEY = "checkpoint_latest:"
+
+
+def _doc_field(first: str | None, name: str) -> str | None:
+    if not first:
+        return None
+    m = _JSON_FIELD[name].search(first)   # first match: top-level fields come first
+    return m.group(1) if m else None
+
+
+class LangGraphThreads:
+    """Collects LangGraph Redis keys during a scan; orphans() lists data whose
+    thread has no checkpoint_latest pointer (and is not a shallow-saver thread)."""
+
+    def __init__(self):
+        self.live: set[str] = set()      # "T:NS" with a pointer or a shallow checkpoint
+        self.data: list = []             # (prefix, rest, bytes, thread id from the value or None)
+
+    def add(self, key: str, pre: str, size: int, pttl, first: str | None) -> None:
+        rest = key[len(pre) + 1:]
+        if pre == "checkpoint_latest":
+            self.live.add(rest)
+            return
+        if pre == "write_registry":
+            if rest.endswith(":shallow"):
+                self.live.add(rest[: -len(":shallow")])
+            return
+        if pre not in THREAD_DATA_PREFIXES:
+            return
+        tid = _doc_field(first, "thread_id")
+        if pre == "checkpoint":
+            cid = _doc_field(first, "checkpoint_id")
+            shallow = (not rest.endswith(":" + cid)) if cid else not _CHECKPOINT_ID.match(rest.rsplit(":", 1)[-1])
+            if shallow:
+                ns = _doc_field(first, "checkpoint_ns")
+                if tid is not None and ns is not None:
+                    self.live.add(f"{tid}:{ns or '__empty__'}")
+                self.live.add(rest + "__empty__" if rest.endswith(":") else rest)
+                return
+        if pttl != -1:
+            return      # has a TTL: goes away on its own
+        self.data.append((pre, rest, size, tid))
+
+    def _is_live(self, rest: str) -> bool:
+        i = rest.find(":")
+        while i != -1:
+            if rest[:i] in self.live:
+                return True
+            i = rest.find(":", i + 1)
+        return False
+
+    def orphans(self) -> list[dict]:
+        threads: dict[str, dict] = {}
+        known = {tid for _, _, _, tid in self.data if tid}
+        for pre, rest, size, tid in self.data:
+            if self._is_live(rest):
+                continue
+            if not tid:
+                if pre == "checkpoint_write":
+                    n = 3 if _INT_SEGMENT.match(rest.rsplit(":", 1)[-1]) else 2
+                else:
+                    n = 2 if pre == "checkpoint_blob" else 1
+                tid = rest.rsplit(":", n)[0]
+                tid = tid[: -len(":__empty__")] if tid.endswith(":__empty__") else tid
+                for i in range(len(tid)):          # a subgraph namespace: use the thread id seen in a value
+                    if tid[i] == ":" and tid[:i] in known:
+                        tid = tid[:i]
+                        break
+            t = threads.setdefault(tid, {"thread_id": tid, "keys": 0, "bytes": 0, "by_prefix": {}})
+            t["keys"] += 1
+            t["bytes"] += size
+            t["by_prefix"][pre] = t["by_prefix"].get(pre, 0) + 1
+        return sorted(threads.values(), key=lambda t: (-t["bytes"], t["thread_id"]))
+
+
+def _can_match_pointer(match: str) -> bool:
+    """Could a SCAN MATCH pattern include checkpoint_latest:* keys?"""
+    lit = re.split(r"[*?\[\\]", match, maxsplit=1)[0]
+    return POINTER_KEY.startswith(lit) or lit.startswith(POINTER_KEY)
+
+
 def scan(url: str, match: str = "*", max_keys: int = 100_000,
          stale_days: int = 30, read_content: bool = True, judge=None) -> Report:
     r = redis.Redis.from_url(url, decode_responses=False,
@@ -363,6 +598,8 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
     # text hash -> {key: bytes}; one entry per key, so a list repeating
     # itself is not counted as many duplicates.
     dupes: dict[str, dict[str, int]] = defaultdict(dict)
+    near: dict[str, dict] = {}        # owner -> normalised text -> (key, text)
+    threads = LangGraphThreads()
     idle_ok = True
     count, truncated = 0, False
 
@@ -432,6 +669,19 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
                 fam.biggest = sorted(fam.biggest, reverse=True)[:5]
 
             texts, first = _parse_read(ktype, reads.get(key))
+            if KNOWN_PREFIXES.get(pre) == "langgraph":
+                threads.add(k, pre, size, pttl, first)
+            obj = None
+            if first and first[:1] in "{[":
+                try:
+                    obj = json.loads(first)
+                except ValueError:
+                    obj = None
+            if pttl == -1 and obj is not None and "expir" in first:
+                ef = expired_field(obj)
+                if ef:
+                    fam.expired += 1
+                    fam.expiry_source = f"field {ef}"
             age = _age_from_json(first) if first else None
             if age is None and isinstance(idles.get(key), int):
                 age = idles[key]
@@ -443,10 +693,16 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
             # Same text for different users is normal; only count repeats
             # within one owner (worked out once per key).
             owner = _owner(k, pre, first) if texts and pre not in HISTORY_PREFIXES else ""
+            # LangGraph: only the store holds memories; its other keys are bookkeeping.
+            memory_like = (pre not in INDEX_PREFIXES and not _TRANSCRIPT.search(fname)
+                           and (KNOWN_PREFIXES.get(pre) != "langgraph" or pre == "store"))
+            covered: list[str] = []
             for ref, text in texts:
                 if len(text) >= 12 and pre not in HISTORY_PREFIXES:
                     h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
                     dupes[h][k] = len(text.encode())
+                if memory_like and _text_leaf(ref) in ("", *TEXT_FIELDS):
+                    note_near(near, owner, k, text)
                 if pre not in HISTORY_PREFIXES:
                     note_not_fact(not_facts, k, ref, text, fname)
                 v = detect.check(text)
@@ -456,6 +712,13 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
                     # One row per distinct text: chat history repeats it in
                     # every snapshot.
                     add_memory(flagged, _normal(text), k, ref, text, v)
+                    if "secret" in v.categories:
+                        covered.append(text)
+            # Secrets anywhere in the value, also in short fields and chat history.
+            if obj is not None:
+                note_secrets(flagged, k, string_leaves(obj), covered)
+            elif ktype == "string" and first:
+                note_secrets(flagged, k, [("", "", first)], covered)
 
     for fam in families.values():
         fam.biggest = sorted(fam.biggest, reverse=True)[:5]
@@ -463,6 +726,21 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
     groups = [g for g in dupes.values() if len(g) > 1]
     dup_entries = sum(len(g) - 1 for g in groups)
     dup_bytes = sum(sum(sorted(g.values())[1:]) for g in groups)
+
+    orphaned: list[dict] = []
+    if threads.data:
+        if truncated:
+            notes.append("orphaned LangGraph thread check skipped: the scan stopped at --max-keys, "
+                         "so some thread pointers may not have been read.")
+        elif not _can_match_pointer(match):
+            notes.append("orphaned LangGraph thread check skipped: --match does not include "
+                         "checkpoint_latest:* keys.")
+        else:
+            orphaned = threads.orphans()
+    near_fams, near_examples, near_capped = near_duplicates(near, family_of)
+    if near_capped:
+        notes.append(f"near-duplicate check compared only the first {detect.NEAR_MAX_PER_OWNER:,} "
+                     f"memories (by key) of {near_capped:,} owners.")
 
     if libraries & {"langgraph"}:
         notes.append("LangGraph Redis layout found: checkpoint keys keep full chat history "
@@ -481,5 +759,7 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
         duplicate_groups=len(groups), duplicate_entries=dup_entries,
         duplicate_bytes=dup_bytes, notes=notes, libraries=sorted(libraries),
         duplicate_families=duplicate_families(groups, family_of),
+        near_duplicate_families=near_fams, near_duplicate_examples=near_examples,
+        orphaned_threads=orphaned,
         not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies, m.key)),
     )

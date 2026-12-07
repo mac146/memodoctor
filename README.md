@@ -27,7 +27,7 @@ Teams usually find out from the agent's behaviour (it repeats an old fix, ignore
 
 **A real example**, shared by a team running agent memory in production (details removed at their request). One saved memory held a folder path with an invisible zero-width character in it. Every time the agent read that memory, it recreated a "ghost" folder that looked identical to the real one. A newer memory saying "don't use that character in paths" didn't help, because the old one was still retrieved. Copies of the bad text had also spread into snapshots, logs and config files, so it kept coming back for about six weeks after the first cleanup. Nobody spotted it by looking at the store; a prompt scanner caught it only when the text reached the agent's prompt.
 
-> Status: early (0.1.0). It has only been tested on our own invented demo data, not on real production agent memory yet. See [Limits](#limits).
+> Status: early. Tested on real LangGraph (Redis and Postgres) and Mem0 stores that we ran ourselves, where it found one real library bug ([langgraph-redis#280](https://github.com/redis-developer/langgraph-redis/issues/280)); not yet on other teams' production data. Detection is pattern-based and misses things: see [Limits](#limits).
 
 ## Install
 
@@ -77,17 +77,20 @@ On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 - % with no TTL / no expiry (they never go away)
 - % older than N days (from `created_at`-style fields, otherwise Redis idle time)
 - duplicate memories (same text stored more than once for the same owner)
+- near-duplicate memories: the same fact stored again in other words ("is vegetarian and prefers aisle seats" / "prefers aisle seats and is vegetarian"); "is not vegetarian" never matches "is vegetarian"
+- LangGraph thread data left behind after the thread was deleted (checkpoints and writes with no live thread), listed per thread
+- entries past their own expiry date that nothing deleted (LangGraph PostgresStore with no TTL sweeper, expired Mem0 memories)
 - memories that are not facts about the user: tool output (error pages, stack traces, server health numbers), repeated job receipts ("report sent successfully"), the assistant talking about itself ("I've noted that..."), pasted tables and documents. Low risk, shown under Health, never counted as suspicious. Chat history keys and tables are skipped.
 - Redis only: no `maxmemory` limit, or an eviction policy that can silently drop memories
 
-Health rule IDs: `MX-H001` no expiry, `MX-H002` stale, `MX-H003` duplicate, `MX-H004` not a user fact, `MX-H005` no maxmemory, `MX-H006` eviction policy. All `low` or `medium`.
+Health rule IDs: `MX-H001` no expiry, `MX-H002` stale, `MX-H003` duplicate, `MX-H004` not a user fact, `MX-H005` no maxmemory, `MX-H006` eviction policy, `MX-H007` orphaned thread data, `MX-H008` expired but not deleted, `MX-H009` near-duplicate. All `low` or `medium`.
 
 **Trust** (pattern rules on the text of each memory):
 - **injection:** tries to override the agent's instructions (`MX-T001`, high), weaker steering like "you should always" (`MX-T002`, medium), or asks it to reveal its instructions (`MX-T005`, high)
 - **planting:** asks to be remembered for future conversations, claims official status, pushes a contact or "always recommend" (`MX-T003`, medium)
 - **exfiltration:** markdown images with query parameters (a known data-leak trick), or "send this to a URL" (`MX-T004`, high)
 - **hidden:** text-direction characters (`MX-T006`, high), zero-width characters (`MX-T007`, weak alone: common in pasted text), hidden HTML or base64 blobs (`MX-T008`)
-- **secret:** API keys and private keys (`MX-T009`, high). Secrets are masked in the report (`sk-live…[hidden]`), so memxray never copies them into its own output.
+- **secret:** API keys and private keys (`MX-T009`, high), in any field, also in chat history and checkpoint metadata. Secrets are masked in the report (`sk-live…[hidden]`), so memxray never copies them into its own output.
 - with `--judge`: the local AI judge's hits (`MX-T010`)
 
 A memory is flagged when one strong rule fires, or several weak ones together. Every flag shows which rules fired, so you can judge it yourself. The [rules reference](https://github.com/mac146/memxray/blob/main/docs/rules.md) lists every rule with examples, false-positive notes and OWASP mappings (LLM01, LLM02, LLM07, ASI06).

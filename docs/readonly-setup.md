@@ -9,7 +9,7 @@ Use a separate account for memxray, not your app's account. Then a security revi
 Create a user that can run only the commands memxray sends:
 
 ```
-ACL SETUSER memxray on >CHOOSE-A-LONG-PASSWORD ~* resetchannels -@all +ping +select +info +config|get +scan +type +pttl +memory|usage +object|idletime +get +getrange +hscan +lrange +zrange +xrange +json.get
+ACL SETUSER memxray on >CHOOSE-A-LONG-PASSWORD ~* resetchannels -@all +ping +select +info +config|get +scan +type +pttl +memory|usage +object|idletime +get +getrange +hscan +lrange +srandmember +zrange +xrange +json.get
 ```
 
 Then scan with it:
