@@ -16,7 +16,7 @@
 | `url_redacted` | string | the scanned URL, password replaced by `***` |
 | `backend` | string | `"redis"` or `"postgres"` |
 | `scanned_keys` | int | keys (Redis) or rows (Postgres) scanned |
-| `truncated` | bool | stopped at `--max-keys` |
+| `truncated` | bool | stopped at `--max-keys` (Postgres: some table was read only in part, not at all, or hit the statement timeout) |
 | `seconds` | number | scan time |
 | `used_memory` | int or null | Redis used memory, or Postgres database size, in bytes |
 | `maxmemory` | int or null | Redis `maxmemory` (null: no limit, or Postgres) |
@@ -32,6 +32,8 @@
 | `near_duplicate_families` | object | family or table name → memories that repeat another one in other words (MX-H009; new after 0.2.0) |
 | `near_duplicate_examples` | object | family or table name → up to 3 example pairs `[key_a, text_a, key_b, text_b]`, texts shortened and secrets masked (new after 0.2.0) |
 | `orphaned_threads` | array of object | LangGraph threads with data left and no live thread (MX-H007): `thread_id`, `keys` (keys or rows), `bytes`, `by_prefix` (key prefix or table → count) (new after 0.2.0) |
+| `invisible` | array of [memory](#memory) | values holding invisible characters (MX-H010; not filtered by baseline) (new after 0.3.0) |
+| `access_times_unchanged` | bool or null | Redis: `true` when the scan changed no key's last-access time (`CLIENT NO-TOUCH` on, or `--no-content`), `false` when values were read without it; `null` for Postgres (new after 0.3.0) |
 | `notes` | array of string | remarks about the scan |
 | `libraries` | array of string | memory libraries recognised, e.g. `"langgraph"`, `"mem0"` |
 | `findings` | array of [finding](#finding) | findings left after baseline and ignore file, most severe first (new in schema 1) |
@@ -66,7 +68,7 @@
 
 ## family
 
-`name`, `keys` (entries), `bytes`, `no_ttl` (entries with no expiry), `stale` (older than `stale_days`), `with_text`, `types` (Redis type → count; `{"table": 1}` for Postgres), `biggest` (up to 5 `[bytes, key]` pairs; Redis only), `expired` (entries past an expiry date kept in the data but still stored), `expiry_source` (where that date was, e.g. `"column expires_at"`, `"field expiration_date"`; empty if none), `expires_with` (Postgres: the table whose deletes remove these rows through `ON DELETE CASCADE`, or null). The last three are new after 0.2.0.
+`name`, `keys` (entries), `bytes`, `no_ttl` (entries with no expiry), `stale` (older than `stale_days`), `with_text`, `types` (Redis type → count; `{"table": 1}` for Postgres), `biggest` (up to 5 `[bytes, key]` pairs; Redis only), `expired` (entries past an expiry date kept in the data but still stored), `expiry_source` (where that date was, e.g. `"column expires_at"`, `"field expiration_date"`; empty if none), `expires_with` (Postgres: the table whose deletes remove these rows through `ON DELETE CASCADE`, or null). Those three are new after 0.2.0. New after 0.3.0: `memory_like` (Postgres: the table looks like agent memory and gets Health findings; always `true` for Redis) and `truncated` (Postgres: the table has more rows than were read).
 
 ## memory
 

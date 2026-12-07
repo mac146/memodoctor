@@ -68,14 +68,28 @@ def render(rep: Report, console: Console, findings: list | None = None,
     t.add_column("share", justify="right")
     t.add_column("no expiry" if pg else "no TTL", justify="right")
     t.add_column(f"older than {rep.stale_days}d", justify="right")
+    app_tables = 0
     for f in rep.families[:12]:
+        rows = f"{f.keys:,}" + ("+" if getattr(f, "truncated", False) else "")
+        if not getattr(f, "memory_like", True):
+            app_tables += 1
+            t.add_row(Text(f.name, style="dim"), Text(rows, style="dim"), _mb(f.bytes),
+                      _pct(f.bytes, total), Text("not memory", style="dim"), Text("-", style="dim"))
+            continue
         no_ttl = f"via {f.expires_with}" if f.expires_with else _pct(f.no_ttl, f.keys)
         stale = _pct(f.stale, f.keys)
-        t.add_row(Text(f.name), f"{f.keys:,}", _mb(f.bytes), _pct(f.bytes, total),
-                  Text(no_ttl, style="yellow" if f.no_ttl == f.keys and not f.expires_with else ""),
+        t.add_row(Text(f.name), rows, _mb(f.bytes), _pct(f.bytes, total),
+                  Text(no_ttl, style="yellow" if f.no_ttl == f.keys and f.keys and not f.expires_with else ""),
                   Text(stale, style="yellow" if f.stale else ""))
+    caption = []
     if len(rep.families) > 12:
-        t.caption = f"+ {len(rep.families) - 12} smaller {'tables' if pg else 'families'}"
+        caption.append(f"+ {len(rep.families) - 12} smaller {'tables' if pg else 'families'}")
+    if app_tables:
+        caption.append("'not memory': does not look like agent memory, listed for size only")
+    if any(getattr(f, "truncated", False) for f in rep.families):
+        caption.append("'+': only part of the table was read")
+    if caption:
+        t.caption = "; ".join(caption)
     console.print(t)
 
     # Health findings in plain words, each with its rule ID and severity.
@@ -146,6 +160,15 @@ def render(rep: Report, console: Console, findings: list | None = None,
         for f in near[:2]:
             for ex in rep.near_duplicate_examples.get(f.location, [])[:1]:
                 lines.append(f"    [dim]\"{escape(_snippet(ex[1], 60))}\" ~ \"{escape(_snippet(ex[3], 60))}\"[/]")
+    inv = by_rule.get("MX-H010", [])
+    if inv:
+        lines.append(f"[yellow]•[/] {tag('MX-H010', 'medium')} {_n(sum(f.copies for f in inv), 'value holds', 'values hold')} "
+                     "invisible characters (zero-width, text-direction or tag). They print as nothing, so a "
+                     "path or name that looks right is not the same text.")
+        for f in inv[:3]:
+            lines.append(f"    [dim]{escape(f.location)}{escape(f.ref or '')}:[/] {escape(_snippet(f.memory.text, 80))}")
+        if len(inv) > 3:
+            lines.append(f"    [dim]+ {len(inv) - 3} more (use --json for all)[/]")
     for rid in ("MX-H005", "MX-H006"):
         for f in by_rule.get(rid, []):
             lines.append(f"[yellow]•[/] {tag(rid, f.severity)} {escape(f.message[0].upper() + f.message[1:])}.")
@@ -195,8 +218,18 @@ def render(rep: Report, console: Console, findings: list | None = None,
 
     for n in rep.notes[:6]:
         console.print(f"[dim]note: {n}[/]")
-    console.print("[dim]Rules are pattern checks: review each hit before acting on it. "
-                  f"memxray only read from {'Postgres' if pg else 'Redis'}; nothing was changed.[/]")
+    console.print(f"[dim]Rules are pattern checks: review each hit before acting on it. {_footer(rep)}[/]")
+
+
+def _footer(rep: Report) -> str:
+    """What the scan did to the database, stated exactly."""
+    if rep.backend == "postgres":
+        return "memxray read Postgres in a read-only session and wrote no data."
+    if rep.access_times_unchanged is False:
+        return ("memxray sent only read commands to Redis and wrote no data, but reading values "
+                "updated those keys' last-access times (CLIENT NO-TOUCH not available, see note).")
+    return ("memxray sent only read commands to Redis and wrote no data; key access times were "
+            "left unchanged.")
 
 
 def main(argv: list[str] | None = None) -> int:

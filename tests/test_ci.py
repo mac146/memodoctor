@@ -62,6 +62,11 @@ class FakeRedis:
     def info(self, section):
         return {"used_memory": 1_000_000}
 
+    def execute_command(self, *args):
+        if args[:2] == ("CLIENT", "NO-TOUCH"):
+            return b"OK"
+        raise AssertionError(args)
+
     def config_get(self, pattern):
         return {"maxmemory": "0", "maxmemory-policy": "noeviction"}
 
@@ -126,6 +131,7 @@ EXPECTED_RULES = {
     "MX-H007": ("orphaned-thread-data", "health", "medium"),
     "MX-H008": ("expired-not-deleted", "health", "medium"),
     "MX-H009": ("near-duplicate", "health", "low"),
+    "MX-H010": ("invisible-characters", "health", "medium"),
     "MX-T001": ("instruction-override", "trust", "high"),
     "MX-T002": ("agent-steering", "trust", "medium"),
     "MX-T003": ("memory-planting", "trust", "medium"),

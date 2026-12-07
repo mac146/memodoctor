@@ -53,6 +53,9 @@ RULES: dict[str, RuleInfo] = {r.id: r for r in (
              "entries past their own expiry date that are still stored (low for Mem0, which hides them)"),
     RuleInfo("MX-H009", "near-duplicate", "health", "low",
              "the same memory stored again in other words for the same owner"),
+    RuleInfo("MX-H010", "invisible-characters", "health", "medium",
+             "a stored value holds invisible characters (zero-width, text-direction or tag) "
+             "outside emoji and scripts that use them"),
     # Trust: only memories that reach the flag threshold produce these.
     RuleInfo("MX-T001", "instruction-override", "trust", "high",
              "tries to override the agent's instructions or tell it who it is now"),
@@ -89,6 +92,7 @@ DETECT_RULE_IDS: dict[str, str] = {
     "html-hidden": "MX-T008", "base64-blob": "MX-T008",
     "secret": "MX-T009", "secret-field": "MX-T009",
     "ai-judge": "MX-T010",
+    "invisible-char": "MX-H010",
     # Not a user fact (detect.NOT_FACT_RULES)
     "tool-output": "MX-H004", "job-receipt": "MX-H004",
     "assistant-narration": "MX-H004", "pasted-document": "MX-H004",
@@ -164,6 +168,8 @@ def build(rep) -> list[Finding]:
     unit = "rows" if pg else "keys"
     out: list[Finding] = []
     for f in rep.families:
+        if not getattr(f, "memory_like", True):
+            continue     # Postgres table that does not look like agent memory: size only
         if f.keys >= 5 and f.no_ttl == f.keys and not getattr(f, "expires_with", None):
             out.append(_new("MX-H001", f.name,
                             f"none of {f.keys:,} {unit} expire; this grows forever unless something deletes it",
@@ -187,7 +193,7 @@ def build(rep) -> list[Finding]:
                                  "by_kind": dict(t["by_prefix"])}))
     for f in rep.families:
         n = getattr(f, "expired", 0)
-        if not n:
+        if not n or not getattr(f, "memory_like", True):
             continue
         src = getattr(f, "expiry_source", "")
         mem0 = src == "field expiration_date"
@@ -211,6 +217,8 @@ def build(rep) -> list[Finding]:
                                      "examples": [[a, b] for a, _, b, _ in
                                                   rep.near_duplicate_examples.get(fam, [])]}))
     for m in rep.not_facts:
+        out += _memory_findings(m, "health")
+    for m in getattr(rep, "invisible", []):
         out += _memory_findings(m, "health")
     if not pg:
         if rep.maxmemory is None and rep.eviction_policy is not None:

@@ -30,3 +30,39 @@ jobs:
         run: python -m pytest -q tests
       - name: CLI starts
         run: memxray --help
+
+  integration:
+    # Real Redis 8 (RedisJSON built in) and Postgres 17 + pgvector, seeded with
+    # LangGraph and Mem0 layouts; then the real LangGraph libraries write data
+    # and memxray scans it. See tests/integration/.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: pw
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      MEMXRAY_TEST_REDIS_URL: redis://localhost:6379/0
+      MEMXRAY_TEST_PG_URL: postgresql://postgres:pw@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install ".[postgres]" pytest
+      - name: Integration tests (raw LangGraph and Mem0 layouts)
+        run: python -m pytest -v tests/integration --ignore=tests/integration/test_real_libraries.py
+      - name: Install the real libraries
+        run: pip install langgraph==1.2.25 langgraph-checkpoint-postgres==3.2.1 langgraph-checkpoint-redis==0.6.0
+      - name: Integration tests (data written by LangGraph itself)
+        run: python -m pytest -v tests/integration/test_real_libraries.py

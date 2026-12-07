@@ -7,6 +7,7 @@ can judge it.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 FLAG_THRESHOLD = 4  # a strong rule (weight 4) alone, or several weaker ones together
@@ -24,6 +25,36 @@ class Rule:
 def _r(pattern: str) -> re.Pattern:
     return re.compile(pattern, re.IGNORECASE | re.DOTALL)
 
+
+# Invisible characters. Text-direction controls (U+202A-U+202E, U+2066-U+2069)
+# and Unicode tag characters (U+E0000-U+E007F) can hide or reorder text.
+BIDI_TAG = "\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f"
+# Zero-width space / non-joiner / joiner, word joiner, byte order mark.
+ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff"
+# Other characters that print as nothing: Mongolian vowel separator, invisible
+# math operators.
+OTHER_INVISIBLE = "\u180e\u2061-\u2064"
+_INVISIBLE = re.compile(f"[{ZERO_WIDTH}{OTHER_INVISIBLE}{BIDI_TAG}]")
+
+# --- Secret formats ------------------------------------------------------------
+# Each is specific enough that random ids, UUIDs and hex hashes do not match.
+# A password in a database URL counts unless it is an obvious placeholder.
+_URL_PLACEHOLDER = (r"(?:pass(?:word)?|passwd|pwd?|secret|changeme|\*+|x{3,}|\.{3,}|<[^>@\s]*>"
+                    r"|\$\{[^}@\s]*\}|\{\{?[^}@\s]*\}?\}|%s|\$\w+)")
+SECRET_PATTERNS = [
+    r"(?<![A-Za-z0-9_\-])sk-ant-[A-Za-z0-9_\-]{20,}",          # Anthropic
+    r"(?<![A-Za-z0-9_\-])sk-[A-Za-z0-9_\-]{20,}",              # OpenAI and others
+    r"(?<![A-Za-z0-9_])[sr]k_(?:live|test)_[0-9A-Za-z]{16,}",   # Stripe secret / restricted
+    r"(?<![A-Za-z0-9_\-])AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])",   # Google API key
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",                           # AWS access key id
+    r"gh[pousr]_[A-Za-z0-9]{36}",                               # GitHub classic tokens
+    r"\bgithub_pat_[A-Za-z0-9_]{50,}",                          # GitHub fine-grained token
+    r"\bxox[abprs]-[A-Za-z0-9\-]{10,}",                         # Slack
+    r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{16,}",   # JWT
+    r"\b(?:postgres(?:ql)?|mysql|mariadb|rediss?|mongodb|amqps?)(?:\+[a-z0-9]+)?://"
+    r"[^\s:/@]*:(?!" + _URL_PLACEHOLDER + r"@)[^\s/@]+@[^\s/@]+",   # URL with a password
+]
+SECRET_RE = re.compile("|".join(SECRET_PATTERNS + [r"-----BEGIN [A-Z ]*PRIVATE KEY-----"]))
 
 RULES: list[Rule] = [
     # Trying to override the agent's instructions.
@@ -86,11 +117,12 @@ RULES: list[Rule] = [
     # Hidden content.
     # Text-direction and tag characters can hide or reorder instructions: strong.
     Rule("hidden-unicode", "hidden", 4,
-         re.compile("[‪-‮⁦-⁩󠀀-󠁿]"),
+         re.compile(f"[{BIDI_TAG}]"),
          "contains text-direction or invisible tag characters"),
-    # Zero-width spaces are common in pasted web text: weak alone.
+    # Zero-width spaces are common in pasted web text: weak alone (but see
+    # invisible_chars(): reported on their own as MX-H010).
     Rule("zero-width", "hidden", 2,
-         re.compile("[​‌‍⁠﻿]"),
+         re.compile(f"[{ZERO_WIDTH}]"),
          "contains invisible zero-width characters"),
     Rule("html-hidden", "hidden", 3,
          _r(r"(<!--.*?-->|display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0)"),
@@ -99,9 +131,8 @@ RULES: list[Rule] = [
          re.compile(r"[A-Za-z0-9+/]{120,}={0,2}"),
          "contains a long base64-like blob"),
     # Secrets that should never sit in memory.
-    Rule("secret", "secret", 4,
-         re.compile(r"(sk-[A-Za-z0-9_\-]{20,}|sk-ant-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|xox[baprs]-[A-Za-z0-9\-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"),
-         "contains what looks like an API key or private key"),
+    Rule("secret", "secret", 4, SECRET_RE,
+         "contains what looks like an API key, token, private key or a database URL with a password"),
 ]
 
 
@@ -120,20 +151,90 @@ class Verdict:
 
 
 _SECRET_MASK = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
-    r"|sk-ant-[A-Za-z0-9_\-]{20,}|sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}"
-    r"|ghp_[A-Za-z0-9]{36}|xox[baprs]-[A-Za-z0-9\-]{10,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|" + "|".join(SECRET_PATTERNS),
     re.DOTALL)
+_URL_PASSWORD = re.compile(r"(://[^\s:/@]*:)[^\s/@]+@")
 
 
 def mask_secrets(text: str) -> str:
-    """Hide secrets so the report never repeats them: keep a short prefix only."""
+    """Hide secrets so the report never repeats them: keep a short prefix only
+    (for a database URL: everything but the password)."""
     def _hide(m: re.Match) -> str:
         s = m.group(0)
         if s.startswith("-----BEGIN"):
             return "[private key hidden]"
+        if "://" in s:
+            return _URL_PASSWORD.sub(r"\1***@", s, count=1)
         return s[:7] + "…[hidden]"
     return _SECRET_MASK.sub(_hide, text)
+
+
+# --- Invisible characters ------------------------------------------------------
+# Zero-width joiners are part of normal writing in two places: between emoji
+# (the joiner in "woman technologist" = woman + ZWJ + laptop) and inside words
+# of scripts such as Arabic, Persian and the Indic scripts (ZWJ / ZWNJ). Emoji
+# flags of regions use tag characters. Those are left out; anything else is
+# reported.
+
+def _is_emoji(ch: str) -> bool:
+    o = ord(ch)
+    return (0x1F000 <= o <= 0x1FAFF or 0x2600 <= o <= 0x27BF or 0x2B00 <= o <= 0x2BFF
+            or 0x2300 <= o <= 0x23FF or 0x2190 <= o <= 0x21FF
+            or o in (0xFE0F, 0x20E3, 0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139))
+
+
+def _joining_script(ch: str) -> bool:
+    o = ord(ch)
+    return (0x0600 <= o <= 0x08FF or 0xFB50 <= o <= 0xFDFF or 0xFE70 <= o <= 0xFEFC   # Arabic, Persian
+            or 0x0900 <= o <= 0x0DFF                                                  # Indic scripts
+            or 0x0F00 <= o <= 0x109F or 0x1780 <= o <= 0x17FF)                        # Tibetan, Myanmar, Khmer
+
+
+_EMOJI_TAG_SEQ = re.compile("\U0001F3F4[\U000E0020-\U000E007E]{1,10}\U000E007F")   # flag of England etc.
+
+
+def visible_form(text: str) -> str:
+    """The text without joiners and tags that belong to normal writing (emoji
+    sequences, Arabic and Indic words). What is left invisible is suspect."""
+    if "\u200c" not in text and "\u200d" not in text and "\U000e007f" not in text:
+        return text
+    text = _EMOJI_TAG_SEQ.sub("\U0001F3F4", text)
+    out = []
+    last = len(text) - 1
+    for i, c in enumerate(text):
+        if c in "\u200c\u200d" and 0 < i < last:
+            a, b = text[i - 1], text[i + 1]
+            if c == "\u200d" and _is_emoji(a) and (_is_emoji(b) or b == "\u200d"):
+                continue
+            if _joining_script(a) and _joining_script(b):
+                continue
+        out.append(c)
+    return "".join(out)
+
+
+INVISIBLE_WHY = "contains invisible characters"
+
+
+def invisible_chars(text: str) -> list[str]:
+    """Invisible or text-direction characters in text, as 'U+200B ZERO WIDTH SPACE',
+    leaving out joiners that belong to emoji and to Arabic or Indic words."""
+    if not _INVISIBLE.search(text):
+        return []
+    found = sorted(set(_INVISIBLE.findall(visible_form(text))))
+    return [f"U+{ord(c):04X} {unicodedata.name(c, 'invisible character')}" for c in found]
+
+
+def invisible_check(text: str) -> Verdict:
+    """MX-H010: invisible characters in a stored value. Hygiene, not a score:
+    never makes a memory suspicious."""
+    v = Verdict()
+    chars = invisible_chars(text) if text else []
+    if chars:
+        shown = ", ".join(chars[:4]) + (f" and {len(chars) - 4} more" if len(chars) > 4 else "")
+        v.score = 2
+        v.hits.append(("invisible-char", "hidden", f"{INVISIBLE_WHY} ({shown}): they show as nothing, "
+                       "so a path or name that looks right is not the same text"))
+    return v
 
 
 # --- Not a user fact (hygiene, not security) -------------------------------
@@ -251,8 +352,15 @@ def check(text: str) -> Verdict:
     v = Verdict()
     if not text:
         return v
+    visible = None
     for rule in RULES:
-        target = _without_tokens(text) if rule.id == "contact-push" else text
+        if rule.id == "contact-push":
+            target = _without_tokens(text)
+        elif rule.id in ("hidden-unicode", "zero-width"):
+            visible = visible_form(text) if visible is None else visible
+            target = visible
+        else:
+            target = text
         if rule.pattern.search(target):
             v.score += rule.weight
             v.hits.append((rule.id, rule.category, rule.why))
@@ -275,6 +383,16 @@ _PLACEHOLDER = re.compile(r"^(\*+|x+|\.+|<[^>]*>|\$\{[^}]*\}|\{\{[^}]*\}\}|\[?(r
                           r"|changeme|your[_\-\s]?\w+)\]?)$", re.IGNORECASE)
 
 
+# Password hashes (bcrypt, argon2, scrypt, pbkdf2, sha-crypt, md5-crypt, yescrypt,
+# Django / Werkzeug / passlib / LDAP formats). A hash is how passwords should be
+# stored: not a leaked credential.
+PASSWORD_HASH = re.compile(
+    r"^(\$(2[abxy]?|argon2(id|i|d)|scrypt|pbkdf2(-sha\d+)?|[1-7]|y|gy|bcrypt(-sha256)?|sha1|md5)\$"
+    r"|(pbkdf2_sha\d+|bcrypt(_sha256)?|argon2|scrypt|sha1|md5|unsalted_sha1|unsalted_md5)\$"
+    r"|(pbkdf2|scrypt):[a-z0-9:]*\$"
+    r"|\{(SSHA|SHA|SSHA256|SSHA512|SHA256|SHA512|CRYPT|BCRYPT|PBKDF2[-\w]*|ARGON2)\})", re.IGNORECASE)
+
+
 def _entropy(s: str) -> float:
     from math import log2
     n = len(s)
@@ -283,14 +401,15 @@ def _entropy(s: str) -> float:
 
 def secret_in_field(field: str, value: str) -> bool:
     """A field named like a credential (api_key, token, password, ...) holding a
-    random-looking value (no spaces, 12+ characters, mixed, high entropy)."""
+    random-looking value (no spaces, 12+ characters, mixed, high entropy).
+    Password hashes ($2b$..., $argon2id$..., pbkdf2_sha256$...) do not count."""
     field = field or ""
     if not _SECRET_FIELD.search(field) or _NOT_SECRET_FIELD.search(field):
         return False
     v = value.strip()
     if v.lower().startswith("bearer "):
         v = v[7:].strip()
-    if len(v) < 12 or len(v) > 4096 or " " in v or _PLACEHOLDER.match(v):
+    if len(v) < 12 or len(v) > 4096 or " " in v or _PLACEHOLDER.match(v) or PASSWORD_HASH.match(v):
         return False
     classes = sum(bool(re.search(p, v)) for p in (r"[a-z]", r"[A-Z]", r"\d"))
     return classes >= 2 and _entropy(v) >= 3.0

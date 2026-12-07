@@ -9,7 +9,7 @@ Use a separate account for memxray, not your app's account. Then a security revi
 Create a user that can run only the commands memxray sends:
 
 ```
-ACL SETUSER memxray on >CHOOSE-A-LONG-PASSWORD ~* resetchannels -@all +ping +select +info +config|get +scan +type +pttl +memory|usage +object|idletime +get +getrange +hscan +lrange +srandmember +zrange +xrange +json.get
+ACL SETUSER memxray on >CHOOSE-A-LONG-PASSWORD ~* resetchannels -@all +ping +select +info +config|get +scan +type +pttl +memory|usage +object|idletime +get +getrange +hscan +lrange +srandmember +zrange +xrange +json.get +client|no-touch
 ```
 
 Then scan with it:
@@ -25,6 +25,7 @@ What the rules mean:
 - `+config|get` allows only `CONFIG GET` (used to read `maxmemory` and the eviction policy), not `CONFIG SET`. You can leave it out: memxray then skips the eviction check and says so.
 - `+json.get` is needed only if you use RedisJSON (LangGraph's Redis checkpointer does).
 - `+object|idletime` is optional. Without it, staleness uses `created_at` fields only.
+- `+client|no-touch` lets memxray turn on `CLIENT NO-TOUCH` (Redis 7.2+) for its own connection, so reading values does not update the keys' last-access time (LRU/LFU), which Redis uses to pick keys to evict. It changes nothing for other clients. Without it (or on Redis older than 7.2) the scan still works, but the keys it read look freshly used afterwards; the report says so. See [SECURITY.md](../SECURITY.md).
 
 Check the user can't write:
 
@@ -61,7 +62,8 @@ Notes:
   ```
   memxray scans only the tables it can read.
 - memxray also opens its own session as read-only, so with this role writes are blocked twice: by the role's grants and by the read-only session.
-- It sets `statement_timeout = 60s` for its own session, so a slow query can't hold locks for long.
+- It sets `statement_timeout = 60s` for its own session, and every query it sends has a `LIMIT`, so a slow query can't hold locks for long. A check that hits the timeout is skipped with a note; the rest of the scan goes on.
+- It lists only tables the role can `SELECT` from (`has_table_privilege`), so a role limited to a few tables scans just those.
 
 Check the role can't write:
 

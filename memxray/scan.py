@@ -1,7 +1,16 @@
 """Read-only scan of a Redis instance holding AI agent memory.
 
 Only read commands are sent: INFO, CONFIG GET, SCAN, TYPE, MEMORY USAGE, PTTL,
-OBJECT IDLETIME, GETRANGE, HSCAN, LRANGE, SRANDMEMBER, ZRANGE, XRANGE, JSON.GET.
+OBJECT IDLETIME, GETRANGE, HSCAN, LRANGE, SRANDMEMBER, ZRANGE, XRANGE, JSON.GET,
+plus CLIENT NO-TOUCH ON for memxray's own connection (it writes no data).
+
+Key access times: reading a value (GETRANGE, HSCAN, LRANGE, ZRANGE, SRANDMEMBER,
+XRANGE, JSON.GET) normally updates the key's LRU/LFU access data, which Redis uses
+for OBJECT IDLETIME and for choosing what to evict. TYPE, PTTL, MEMORY USAGE,
+OBJECT and SCAN do not (Redis looks those keys up with LOOKUP_NOTOUCH; checked on
+Redis 8.12, see bench/real/redis_touch_probe.py). So memxray turns on CLIENT
+NO-TOUCH (Redis 7.2+) on every connection it opens, and reads OBJECT IDLETIME
+before any value of the batch either way.
 """
 from __future__ import annotations
 
@@ -112,6 +121,8 @@ class Family:
     expired: int = 0           # past an expiry date kept in the data, but still stored
     expiry_source: str = ""    # where that date was: "column expires_at", "field expiration_date"
     expires_with: str | None = None   # Postgres: rows go with this table (ON DELETE CASCADE)
+    memory_like: bool = True   # Postgres: looks like agent memory (else: listed for size only)
+    truncated: bool = False    # Postgres: the table has more rows than were read
 
 
 @dataclass
@@ -137,6 +148,10 @@ class Report:
     near_duplicate_families: dict = field(default_factory=dict)  # family/table -> near-duplicate memories
     near_duplicate_examples: dict = field(default_factory=dict)  # family/table -> up to 3 example pairs
     orphaned_threads: list = field(default_factory=list)    # LangGraph thread data with no live thread
+    invisible: list[Memory] = field(default_factory=list)   # MX-H010: invisible characters in a value
+    # Redis: True when no key's access time (LRU/LFU) was changed by the scan;
+    # False when values were read without CLIENT NO-TOUCH. None for Postgres.
+    access_times_unchanged: bool | None = None
 
 
 def _redact(url: str) -> str:
@@ -349,6 +364,17 @@ def note_not_fact(found: dict, where: str, ref: str, text: str, scope: str = "")
     if not v.hits:
         return
     add_memory(found, _DIGITS.sub("#", _normal(text)), where, ref, text, v)
+
+
+def note_invisible(found: dict, where: str, ref: str, text: str, scope: str = "") -> None:
+    """MX-H010: a value holding invisible characters (zero-width, text-direction,
+    tag), outside emoji sequences and scripts that use joiners. Chat history
+    (scope) is skipped. The report shows the characters as \\uXXXX."""
+    if _TRANSCRIPT.search(scope or where):
+        return
+    v = detect.invisible_check(text)
+    if v.hits:
+        add_memory(found, _normal(text), where, ref, text, v)
 
 
 def is_past(v, now: float | None = None) -> bool:
@@ -574,14 +600,44 @@ def _can_match_pointer(match: str) -> bool:
     return POINTER_KEY.startswith(lit) or lit.startswith(POINTER_KEY)
 
 
+def _no_touch_hook(state: dict):
+    """redis-py connect hook: the usual handshake, then CLIENT NO-TOUCH ON so that
+    reading values does not update the keys' LRU/LFU access data (Redis 7.2+).
+    Runs on every (re)connect, since the setting belongs to one connection."""
+    def hook(conn):
+        conn.on_connect()
+        try:
+            conn.send_command("CLIENT", "NO-TOUCH", "ON")
+            conn.read_response()
+            state.setdefault("ok", True)
+        except redis.ResponseError as e:   # Redis < 7.2, or the ACL user lacks client|no-touch
+            state["ok"] = False
+            state["error"] = str(e).split("\n")[0][:120]
+    return hook
+
+
 def scan(url: str, match: str = "*", max_keys: int = 100_000,
          stale_days: int = 30, read_content: bool = True, judge=None) -> Report:
+    touch: dict = {}
     r = redis.Redis.from_url(url, decode_responses=False,
-                             socket_timeout=10, socket_connect_timeout=5)
+                             socket_timeout=10, socket_connect_timeout=5,
+                             redis_connect_func=_no_touch_hook(touch))
     t0 = time.time()
     notes: list[str] = []
 
     info = r.info("memory")
+    if "ok" not in touch:
+        # The hook did not run (a client that ignores redis_connect_func): ask directly.
+        try:
+            r.execute_command("CLIENT", "NO-TOUCH", "ON")
+            touch["ok"] = True
+        except redis.ResponseError as e:
+            touch["ok"], touch["error"] = False, str(e).split("\n")[0][:120]
+    if not touch["ok"] and read_content:
+        notes.append("CLIENT NO-TOUCH is not available (needs Redis 7.2+ and, with ACLs, "
+                     "+client|no-touch): reading values updated those keys' last-access time "
+                     "(used for LRU/LFU eviction). Idle times were read before the values. "
+                     f"Redis said: {touch.get('error', '')}")
     try:
         cfg = r.config_get("maxmemory*")
         maxmemory = int(cfg.get(b"maxmemory", cfg.get("maxmemory", 0)) or 0) or None
@@ -594,6 +650,7 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
     families: dict[str, Family] = {}
     flagged: dict[str, Memory] = {}   # normalized text -> first hit
     not_facts: dict[str, Memory] = {}
+    invisible: dict[str, Memory] = {}
     libraries: set[str] = set()
     # text hash -> {key: bytes}; one entry per key, so a list repeating
     # itself is not counted as many duplicates.
@@ -619,36 +676,37 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
             yield batch
 
     for batch in batches():
+        # Metadata first, OBJECT IDLETIME included: none of these touch the key,
+        # and the idle time must be read before any value read below could
+        # reset it (when CLIENT NO-TOUCH is not available).
+        per_key = 4 if idle_ok else 3
         p = r.pipeline(transaction=False)
         for key in batch:
             p.type(key)
             p.memory_usage(key)
             p.pttl(key)
+            if idle_ok:
+                p.object("idletime", key)
         meta = p.execute(raise_on_error=False)
         rows = []
+        idles = {}
         for i, key in enumerate(batch):
-            ktype, size, pttl = meta[3 * i: 3 * i + 3]
+            ktype, size, pttl = meta[per_key * i: per_key * i + 3]
             ktype = ktype.decode() if isinstance(ktype, bytes) else str(ktype)
             size = size if isinstance(size, int) else 0
             rows.append((key, ktype, size, pttl))
+            if idle_ok:
+                idles[key] = meta[per_key * i + 3]
+        if idle_ok and rows and isinstance(idles[rows[0][0]], redis.ResponseError):
+            idle_ok = False  # LFU policy: OBJECT IDLETIME is refused
+            idles = {}
+            notes.append("OBJECT IDLETIME is refused (LFU eviction policy?); staleness uses created_at fields only.")
 
         reads = {}
         if read_content:
             p = r.pipeline(transaction=False)
             queued = [key for key, ktype, _, _ in rows if _queue_read(p, key, ktype)]
             reads = dict(zip(queued, p.execute(raise_on_error=False)))
-
-        idles = {}
-        if idle_ok:
-            p = r.pipeline(transaction=False)
-            for key, *_ in rows:
-                p.object("idletime", key)
-            res = p.execute(raise_on_error=False)
-            if res and isinstance(res[0], Exception):
-                idle_ok = False  # LFU policy: OBJECT IDLETIME is refused
-                notes.append("OBJECT IDLETIME is refused (LFU eviction policy?); staleness uses created_at fields only.")
-            else:
-                idles = dict(zip((k for k, *_ in rows), res))
 
         for key, ktype, size, pttl in rows:
             k = key.decode("utf-8", errors="replace")
@@ -697,6 +755,7 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
             memory_like = (pre not in INDEX_PREFIXES and not _TRANSCRIPT.search(fname)
                            and (KNOWN_PREFIXES.get(pre) != "langgraph" or pre == "store"))
             covered: list[str] = []
+            shown: set[str] = set()      # texts flagged by the trust rules (MX-T007 covers them)
             for ref, text in texts:
                 if len(text) >= 12 and pre not in HISTORY_PREFIXES:
                     h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
@@ -712,13 +771,23 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
                     # One row per distinct text: chat history repeats it in
                     # every snapshot.
                     add_memory(flagged, _normal(text), k, ref, text, v)
+                    shown.add(text)
                     if "secret" in v.categories:
                         covered.append(text)
+                else:
+                    note_invisible(invisible, k, ref, text, fname)
             # Secrets anywhere in the value, also in short fields and chat history.
+            leaves = None
             if obj is not None:
-                note_secrets(flagged, k, string_leaves(obj), covered)
+                leaves = string_leaves(obj)
             elif ktype == "string" and first:
-                note_secrets(flagged, k, [("", "", first)], covered)
+                leaves = [("", "", first)]
+            if leaves:
+                note_secrets(flagged, k, leaves, covered)
+                # Invisible characters in short fields too (a path, a name).
+                for ref, _, text in leaves:
+                    if not any(text in t for t in shown):
+                        note_invisible(invisible, k, ref, text, fname)
 
     for fam in families.values():
         fam.biggest = sorted(fam.biggest, reverse=True)[:5]
@@ -762,4 +831,6 @@ def scan(url: str, match: str = "*", max_keys: int = 100_000,
         near_duplicate_families=near_fams, near_duplicate_examples=near_examples,
         orphaned_threads=orphaned,
         not_facts=sorted(not_facts.values(), key=lambda m: (-m.verdict.score, -m.copies, m.key)),
+        invisible=sorted(invisible.values(), key=lambda m: m.key),
+        access_times_unchanged=bool(touch.get("ok")) or not read_content,
     )

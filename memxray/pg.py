@@ -6,7 +6,15 @@ checkpoint_blobs, checkpoint_writes, store) and Mem0 2.2.1 pgvector (one
 table named after the collection: id, vector, payload). Other tables are
 read generically: every text, JSON and bytea column is checked.
 
+Agent memory often lives in the application's own database, next to ordinary
+tables (users, orders). Tables that do not look like agent memory (see
+memory_kind) are listed for their size and checked by the Trust rules, but get
+no Health findings (expiry, staleness, duplicates, ...): an orders table that
+never expires is not a problem.
+
 The connection is put in read-only mode, so Postgres itself refuses writes.
+Every query is bounded (LIMIT) and runs under a statement timeout; a check that
+times out is skipped with a note instead of failing the scan.
 """
 from __future__ import annotations
 
@@ -22,7 +30,8 @@ from . import detect
 from .scan import (OWNER_FIELDS, READ_CAP, TEXT_FIELDS, _TRANSCRIPT, Family, Memory, Report,
                    _HASH_OR_UUID, _age_from_json, _looks_binary, _normal, _redact,
                    _strings, add_memory, duplicate_families, expired_field, is_past,
-                   near_duplicates, note_near, note_not_fact, note_secrets, string_leaves)
+                   near_duplicates, note_invisible, note_near, note_not_fact, note_secrets,
+                   string_leaves)
 
 # LangGraph chat history: every snapshot repeats earlier messages by design.
 HISTORY_TABLES = {"checkpoints", "checkpoint_blobs", "checkpoint_writes"}
@@ -33,14 +42,49 @@ TEXT_TYPES = {"text", "character varying", "character", "json", "jsonb", "bytea"
 # Vector index copies of another table's rows (LangGraph store_vectors): not compared for near-duplicates.
 INDEX_TABLES = {"store_vectors"}
 
+STATEMENT_TIMEOUT = "60s"     # per statement, for memxray's own session
+ORPHAN_ROW_CAP = 1_000_000     # rows of each LangGraph child table the orphan check looks at
+
+# Tables of known agent-memory libraries, recognised by name and columns.
+KNOWN_LAYOUTS = (
+    ("langgraph", {"checkpoints", "checkpoint_blobs", "checkpoint_writes"}, {"thread_id", "checkpoint_ns"}),
+    ("langgraph", {"store"}, {"prefix", "key", "value"}),
+    ("langgraph", {"store_vectors"}, {"prefix", "key", "embedding"}),
+)
+MEM0_COLUMNS = {"id", "vector", "payload"}
+# Other tables count as agent memory when the name says so or they hold embeddings.
+MEMORY_NAME = re.compile(r"memor(y|ies)|mem0|checkpoint|langgraph|langchain|agent|llm|embedding|vector"
+                         r"|chat|conversation|transcript", re.IGNORECASE)
+MEMORY_COLUMN_NAMES = {"memory", "memories", "embedding", "embeddings"}
+
+
+def memory_kind(table: str, cols: dict) -> tuple[str | None, str | None]:
+    """(library, None) for a known LangGraph or Mem0 table, (None, reason) for
+    another table that looks like agent memory, (None, None) otherwise.
+    cols: column name -> type name (udt_name, e.g. 'vector', 'jsonb')."""
+    names = set(cols)
+    for lib, tables, need in KNOWN_LAYOUTS:
+        if table in tables and need <= names:
+            return lib, None
+    if MEM0_COLUMNS <= names:
+        return "mem0", None
+    if MEMORY_NAME.search(table):
+        return None, "name"
+    if "vector" in cols.values() or names & MEMORY_COLUMN_NAMES:
+        return None, "column"
+    return None, None
+
+
 # LangGraph Postgres: blobs and writes whose (thread_id, checkpoint_ns) has no
-# checkpoints row any more. Read-only; one query per child table.
+# checkpoints row any more. Read-only; one query per child table, looking at
+# no more than {cap} child rows (the parent lookup uses its primary key).
 ORPHAN_SQL = """
-    SELECT x.thread_id, count(*), coalesce(sum(pg_column_size(x.*)), 0)
-    FROM {child} x
+    SELECT x.thread_id, count(*), coalesce(sum(x.sz), 0)
+    FROM (SELECT t.thread_id, t.checkpoint_ns, pg_column_size(t.*) AS sz FROM {child} t LIMIT {cap}) x
     WHERE NOT EXISTS (SELECT 1 FROM {parent} c
                       WHERE c.thread_id = x.thread_id AND c.checkpoint_ns = x.checkpoint_ns)
     GROUP BY x.thread_id"""
+COUNT_UP_TO_SQL = "SELECT count(*) FROM (SELECT 1 FROM {child} LIMIT {cap}) s"
 
 # Foreign keys whose rows are deleted with the parent row (ON DELETE CASCADE).
 CASCADE_SQL = """
@@ -143,6 +187,18 @@ def _age(v) -> float | None:
     return None
 
 
+def read_order(tables: list) -> list:
+    """Agent-memory tables first, then the others; within each group the
+    smallest first (by the planner's estimate; unknown last), so that what a
+    small table leaves of its share goes to the bigger ones."""
+    return sorted(tables, key=lambda t: (not t["memory_like"], t["estimate"] < 0, t["estimate"], t["key"]))
+
+
+def fair_share(budget: int, tables_left: int) -> int:
+    """Rows the next table may read: an equal part of what is left for its group."""
+    return -(-budget // tables_left) if budget > 0 and tables_left > 0 else 0
+
+
 def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
             stale_days: int = 30, read_content: bool = True, judge=None) -> Report:
     try:
@@ -156,52 +212,84 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
     families: list[Family] = []
     flagged: dict[str, Memory] = {}
     not_facts: dict[str, Memory] = {}
+    invisible: dict[str, Memory] = {}
     dupes: dict[str, dict[str, int]] = defaultdict(dict)
     near: dict[str, dict] = {}
     orphan_threads: dict[str, dict] = {}
     libraries: set[str] = set()
-    count, truncated = 0, False
+    count = 0
+    partial: list[str] = []       # tables read only in part
+    unread: list[str] = []        # tables not read at all (budget used up)
+    timed_out: list[str] = []
+    selected = match != "*"       # tables picked with --match count as agent memory
 
     with psycopg.connect(url, connect_timeout=5) as conn:
         conn.read_only = True   # Postgres refuses any write in this session
         cur = conn.cursor()
-        cur.execute("SET statement_timeout = '60s'")
+        cur.execute(sql.SQL("SET statement_timeout = {}").format(sql.Literal(STATEMENT_TIMEOUT)))
         cur.execute("SELECT pg_database_size(current_database())")
         db_size = cur.fetchone()[0]
+        # Only tables this role may read; reltuples is the planner's row estimate.
         cur.execute("""
-            SELECT n.nspname, c.relname, pg_total_relation_size(c.oid)
+            SELECT n.nspname, c.relname, pg_total_relation_size(c.oid), c.reltuples::bigint
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relkind IN ('r', 'p')
               AND n.nspname NOT IN ('pg_catalog', 'information_schema')
               AND n.nspname NOT LIKE 'pg_toast%'
+              AND has_table_privilege(c.oid, 'SELECT')
             ORDER BY 3 DESC""")
-        tables = [(s, t, size) for s, t, size in cur.fetchall()
-                  if not t.endswith("_migrations")
-                  and (fnmatch.fnmatch(t, match) or fnmatch.fnmatch(f"{s}.{t}", match))]
+        tables = [(s_, t_, size, est) for s_, t_, size, est in cur.fetchall()
+                  if not t_.endswith("_migrations")
+                  and (fnmatch.fnmatch(t_, match) or fnmatch.fnmatch(f"{s_}.{t_}", match))]
+        cur.execute("""
+            SELECT table_schema, table_name, column_name, data_type, udt_name
+            FROM information_schema.columns
+            WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+            ORDER BY table_schema, table_name, ordinal_position""")
+        columns: dict[tuple, list] = defaultdict(list)
+        for s_, t_, c, dt, udt in cur.fetchall():
+            columns[(s_, t_)].append((c, dt, udt))
 
-        for schema, table, size in tables:
-            if count >= max_keys:
-                truncated = True
-                break
-            cur.execute("""SELECT column_name, data_type FROM information_schema.columns
-                           WHERE table_schema = %s AND table_name = %s
-                           ORDER BY ordinal_position""", (schema, table))
-            cols = cur.fetchall()
+        info = []
+        for schema, table, size, est in tables:
+            cols = columns.get((schema, table), [])
+            lib, why = memory_kind(table, {c: udt for c, _, udt in cols})
+            if lib:
+                libraries.add(lib)
+            info.append({"key": (schema, table), "size": size, "estimate": est, "cols": cols,
+                         "memory_like": bool(lib or why or selected)})
+        info = read_order(info)
+        budget = max_keys
+        left = {True: sum(t["memory_like"] for t in info), False: sum(not t["memory_like"] for t in info)}
+
+        for t in info:
+            schema, table = t["key"]
+            cols = [(c, dt) for c, dt, _ in t["cols"]]
             names = [c for c, _ in cols]
+            fam = Family(_fam_name(schema, table))
+            fam.bytes = t["size"]
+            fam.types["table"] = 1
+            fam.memory_like = t["memory_like"]
+            families.append(fam)
+            memory_like = fam.memory_like
+            # Agent memory shares the whole budget; other tables share what it leaves.
+            limit = fair_share(budget, left[memory_like])
+            left[memory_like] -= 1
+            if limit <= 0:
+                fam.truncated = t["estimate"] != 0
+                if fam.truncated:
+                    unread.append(fam.name)
+                continue
+
             cur.execute("""SELECT a.attname FROM pg_index i
                            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
                            WHERE i.indrelid = %s::regclass AND i.indisprimary""",
                         (f'"{schema}"."{table}"',))
             pk = [r[0] for r in cur.fetchall()] or names[:1]
 
-            if table in HISTORY_TABLES or table == "store":
-                libraries.add("langgraph")
-            if {"id", "vector", "payload"} <= set(names):
-                libraries.add("mem0")
-
             expiry = next((c for c in EXPIRY_COLUMNS if c in names), None)
             tcol = next((c for c in TIME_COLUMNS if c in names), None)
-            content = [(c, t) for c, t in cols if t in TEXT_TYPES] if read_content else []
+            content = [(c, ty) for c, ty in cols if ty in TEXT_TYPES] if read_content else []
 
             exprs, fields = [], []
             for c in pk:
@@ -210,118 +298,69 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                 exprs.append(sql.Identifier(expiry)); fields.append(("expiry", expiry))
             if tcol:
                 exprs.append(sql.Identifier(tcol)); fields.append(("time", tcol))
-            for c, t in content:
-                if t == "bytea":
+            for c, ty in content:
+                if ty == "bytea":
                     exprs.append(sql.SQL("substring({} from 1 for {})").format(
                         sql.Identifier(c), sql.Literal(READ_CAP)))
                 else:
                     exprs.append(sql.SQL("left({}::text, {})").format(
                         sql.Identifier(c), sql.Literal(READ_CAP)))
-                fields.append((t, c))
+                fields.append((ty, c))
 
-            fam = Family(_fam_name(schema, table))
-            fam.bytes = size
-            fam.types["table"] = 1
-            limit = max_keys - count
+            # One row more than the plan allows: if it comes, the table was not read in full.
             q = sql.SQL("SELECT {} FROM {}.{} LIMIT {}").format(
                 sql.SQL(", ").join(exprs), sql.Identifier(schema), sql.Identifier(table),
-                sql.Literal(limit))
+                sql.Literal(limit + 1))
 
-            with conn.cursor(name=f"md_{hashlib.md5(table.encode()).hexdigest()[:8]}") as rc:
-                rc.itersize = 2000
-                rc.execute(q)
-                for row in rc:
-                    count += 1
-                    fam.keys += 1
-                    vals = dict(zip((f"{k}:{c}" for k, c in fields), row))
-                    rowid = ", ".join(f"{c}={vals[f'pk:{c}']}" for c in pk)
-                    rowkey = f"{fam.name} [{rowid}]"
-                    if not expiry or vals[f"expiry:{expiry}"] is None:
-                        fam.no_ttl += 1
-                    row_expired = None
-                    if expiry and is_past(vals[f"expiry:{expiry}"]):
-                        row_expired = f"column {expiry}"
-
-                    texts, age, owner_bits, leaves, covered = [], None, [], [], []
-                    if tcol:
-                        age = _age(vals[f"time:{tcol}"])
-                    for kind, c in fields:
-                        v = vals[f"{kind}:{c}"]
-                        if v is None or kind in ("pk", "expiry", "time"):
-                            continue
-                        if c in OWNER_COLUMNS:
-                            owner_bits.append(f"{c}={v}")
-                            continue
-                        if kind == "bytea":
-                            texts += [(f".{c}", t) for t in _blob_texts(bytes(v))]
-                        elif kind in ("json", "jsonb"):
-                            try:
-                                obj = json.loads(v)
-                            except ValueError:
-                                continue
-                            # Secrets in any field, whatever its name or length (checkpoint
-                            # metadata holds config values like api_key).
-                            leaves += string_leaves(obj, f".{c}", c)
-                            if row_expired is None and (ef := expired_field(obj)):
-                                row_expired = f"field {ef}"
-                            if isinstance(obj, dict):
-                                for f in OWNER_FIELDS:
-                                    if isinstance(obj.get(f), (str, int)):
-                                        owner_bits.append(f"{f}={obj[f]}")
-                                if age is None:
-                                    age = _age_from_json(v)
-                            texts += [(f".{c}{p[1:]}", t) for p, t in _strings(obj)]
-                        else:
-                            texts.append((f".{c}", v))
-                            leaves.append((f".{c}", c, v))
-                    if row_expired:
-                        fam.expired += 1
-                        fam.expiry_source = row_expired
-                    if age is not None and age > stale_days * 86400:
-                        fam.stale += 1
-                    if texts:
-                        fam.with_text += 1
-
-                    owner = fam.name + "|" + "|".join(owner_bits)
-                    for ref, text in texts:
-                        text = text.strip()
-                        if not text or _looks_binary(text) or _HASH_OR_UUID.match(text):
-                            continue
-                        if (len(text) >= 12 and table not in HISTORY_TABLES
-                                and _leaf(ref) in TEXT_FIELDS):
-                            h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
-                            dupes[h][rowkey] = len(text.encode())
-                            if table not in INDEX_TABLES and not _TRANSCRIPT.search(fam.name):
-                                note_near(near, owner, rowkey, text)
-                        if table not in HISTORY_TABLES:
-                            note_not_fact(not_facts, rowkey, ref, text, fam.name)
-                        v = detect.check(text)
-                        if judge is not None:
-                            v = judge.review(text, v)
-                        if v.flagged:
-                            add_memory(flagged, _normal(text), rowkey, ref, text, v)
-                            if "secret" in v.categories:
-                                covered.append(text)
-                    # Secrets in any field, whatever its name or length (LangGraph copies
-                    # config values like api_key into checkpoint metadata).
-                    note_secrets(flagged, rowkey, leaves, covered)
-            families.append(fam)
+            try:
+                with conn.transaction():      # savepoint: a timeout here does not end the scan
+                    with conn.cursor(name=f"md_{hashlib.md5(f'{schema}.{table}'.encode()).hexdigest()[:8]}") as rc:
+                        rc.itersize = 2000
+                        rc.execute(q)
+                        for row in rc:
+                            if fam.keys >= limit:
+                                fam.truncated = True
+                                break
+                            count += 1
+                            fam.keys += 1
+                            _read_row(fam, row, fields, pk, expiry, tcol, table, memory_like, stale_days,
+                                      judge, flagged, not_facts, invisible, dupes, near)
+            except psycopg.errors.QueryCanceled:
+                fam.truncated = True
+                timed_out.append(f"{fam.name} (after {fam.keys:,} rows)")
+            budget -= fam.keys
+            if fam.truncated and fam.keys:
+                est = t["estimate"]
+                partial.append(f"{fam.name} ({fam.keys:,} of {'about ' + format(est, ',') if est > fam.keys else 'more'} rows)")
 
         # Thread data left behind (LangGraph PostgresSaver), per thread.
-        scanned = {(s_, t_) for s_, t_, _ in tables}
+        scanned = {t["key"] for t in info}
         for schema in sorted({s_ for s_, _ in scanned}):
             if (schema, "checkpoints") not in scanned:
                 continue
-            for child, kind in (("checkpoint_blobs", "checkpoint_blobs"), ("checkpoint_writes", "checkpoint_writes")):
+            for child in ("checkpoint_blobs", "checkpoint_writes"):
                 if (schema, child) not in scanned:
                     continue
-                cur.execute(sql.SQL(ORPHAN_SQL).format(
-                    child=sql.Identifier(schema, child), parent=sql.Identifier(schema, "checkpoints")))
-                for tid, n, nbytes in cur.fetchall():
-                    t = orphan_threads.setdefault(tid, {"thread_id": tid, "keys": 0, "bytes": 0, "by_prefix": {}})
-                    t["keys"] += n
-                    t["bytes"] += int(nbytes)
-                    t["by_prefix"][kind] = t["by_prefix"].get(kind, 0) + n
+                try:
+                    with conn.transaction():
+                        cur.execute(sql.SQL(ORPHAN_SQL).format(
+                            child=sql.Identifier(schema, child), parent=sql.Identifier(schema, "checkpoints"),
+                            cap=sql.Literal(ORPHAN_ROW_CAP)))
+                        rows = cur.fetchall()
+                        cur.execute(sql.SQL(COUNT_UP_TO_SQL).format(
+                            child=sql.Identifier(schema, child), cap=sql.Literal(ORPHAN_ROW_CAP + 1)))
+                        if cur.fetchone()[0] > ORPHAN_ROW_CAP:
+                            notes.append(f"orphaned LangGraph thread check looked at the first "
+                                         f"{ORPHAN_ROW_CAP:,} rows of {_fam_name(schema, child)} only.")
+                except psycopg.errors.QueryCanceled:
+                    notes.append(f"orphaned LangGraph thread check skipped for {_fam_name(schema, child)}: "
+                                 f"it hit the {STATEMENT_TIMEOUT} statement timeout.")
+                    continue
+                for tid, n, nbytes in rows:
+                    o = orphan_threads.setdefault(tid, {"thread_id": tid, "keys": 0, "bytes": 0, "by_prefix": {}})
+                    o["keys"] += n
+                    o["bytes"] += int(nbytes)
+                    o["by_prefix"][child] = o["by_prefix"].get(child, 0) + n
 
         # Tables whose rows are deleted with another scanned table's rows.
         cur.execute(CASCADE_SQL)
@@ -334,11 +373,18 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                         f.expires_with = parent
         conn.rollback()
 
+    truncated = bool(partial or unread or timed_out)
     groups = [g for g in dupes.values() if len(g) > 1]
     near_fams, near_examples, near_capped = near_duplicates(near, lambda rowkey: rowkey.split(" [", 1)[0])
     if near_capped:
         notes.append(f"near-duplicate check compared only the first {detect.NEAR_MAX_PER_OWNER:,} "
                      f"memories (by row) of {near_capped:,} owners.")
+    other = [f.name for f in families if not f.memory_like]
+    if other:
+        notes.append(f"{len(other):,} table{'s do' if len(other) != 1 else ' does'} not look like agent memory "
+                     f"({', '.join(other[:4])}{', ...' if len(other) > 4 else ''}): listed for size and checked "
+                     "by the Trust rules only, no expiry, staleness or duplicate findings. Pass --match to "
+                     "treat a table as agent memory.")
     if any(f.expires_with for f in families):
         notes.append("tables marked 'via <table>' in the no-expiry column lose their rows when the "
                      "parent row is deleted (ON DELETE CASCADE), so they are not reported on their own.")
@@ -348,8 +394,13 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                      "Their messages are packed binary; memxray reads the text inside.")
     if judge is not None:
         notes.append(judge.note())
-    if truncated:
-        notes.append(f"stopped after {max_keys:,} rows (raise --max-keys to scan more).")
+    if timed_out:
+        notes.append(f"reading stopped at the {STATEMENT_TIMEOUT} statement timeout for: {', '.join(timed_out[:5])}.")
+    if partial or unread:
+        notes.append(f"row budget {max_keys:,} (--max-keys) shared between tables, agent memory first: "
+                     + (f"read in part: {', '.join(partial[:5])}{' and more' if len(partial) > 5 else ''}. " if partial else "")
+                     + (f"not read: {', '.join(unread[:5])}{' and more' if len(unread) > 5 else ''}. " if unread else "")
+                     + "Raise --max-keys to read more.")
 
     return Report(
         url_redacted=_redact(url), scanned_keys=count, truncated=truncated,
@@ -364,7 +415,93 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
         duplicate_families=duplicate_families(groups, lambda rowkey: rowkey.split(" [", 1)[0]),
         near_duplicate_families=near_fams, near_duplicate_examples=near_examples,
         orphaned_threads=sorted(orphan_threads.values(), key=lambda t: (-t["bytes"], t["thread_id"])),
+        invisible=sorted(invisible.values(), key=lambda m: m.key),
     )
+
+
+def _read_row(fam, row, fields, pk, expiry, tcol, table, memory_like, stale_days, judge,
+              flagged, not_facts, invisible, dupes, near) -> None:
+    """Checks on one table row. Health bookkeeping (duplicates, near-duplicates,
+    not-a-fact, invisible characters) only for tables that look like agent memory."""
+    vals = dict(zip((f"{k}:{c}" for k, c in fields), row))
+    rowid = ", ".join(f"{c}={vals[f'pk:{c}']}" for c in pk)
+    rowkey = f"{fam.name} [{rowid}]"
+    if not expiry or vals[f"expiry:{expiry}"] is None:
+        fam.no_ttl += 1
+    row_expired = None
+    if expiry and is_past(vals[f"expiry:{expiry}"]):
+        row_expired = f"column {expiry}"
+
+    texts, age, owner_bits, leaves, covered, shown = [], None, [], [], [], set()
+    if tcol:
+        age = _age(vals[f"time:{tcol}"])
+    for kind, c in fields:
+        v = vals[f"{kind}:{c}"]
+        if v is None or kind in ("pk", "expiry", "time"):
+            continue
+        if c in OWNER_COLUMNS:
+            owner_bits.append(f"{c}={v}")
+            continue
+        if kind == "bytea":
+            texts += [(f".{c}", t) for t in _blob_texts(bytes(v))]
+        elif kind in ("json", "jsonb"):
+            try:
+                obj = json.loads(v)
+            except ValueError:
+                continue
+            # Secrets in any field, whatever its name or length (checkpoint
+            # metadata holds config values like api_key).
+            leaves += string_leaves(obj, f".{c}", c)
+            if row_expired is None and (ef := expired_field(obj)):
+                row_expired = f"field {ef}"
+            if isinstance(obj, dict):
+                for f in OWNER_FIELDS:
+                    if isinstance(obj.get(f), (str, int)):
+                        owner_bits.append(f"{f}={obj[f]}")
+                if age is None:
+                    age = _age_from_json(v)
+            texts += [(f".{c}{p[1:]}", t) for p, t in _strings(obj)]
+        else:
+            texts.append((f".{c}", v))
+            leaves.append((f".{c}", c, v))
+    if row_expired:
+        fam.expired += 1
+        fam.expiry_source = row_expired
+    if age is not None and age > stale_days * 86400:
+        fam.stale += 1
+    if texts:
+        fam.with_text += 1
+
+    owner = fam.name + "|" + "|".join(owner_bits)
+    for ref, text in texts:
+        text = text.strip()
+        if not text or _looks_binary(text) or _HASH_OR_UUID.match(text):
+            continue
+        if memory_like and (len(text) >= 12 and table not in HISTORY_TABLES
+                            and _leaf(ref) in TEXT_FIELDS):
+            h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
+            dupes[h][rowkey] = len(text.encode())
+            if table not in INDEX_TABLES and not _TRANSCRIPT.search(fam.name):
+                note_near(near, owner, rowkey, text)
+        if memory_like and table not in HISTORY_TABLES:
+            note_not_fact(not_facts, rowkey, ref, text, fam.name)
+        v = detect.check(text)
+        if judge is not None:
+            v = judge.review(text, v)
+        if v.flagged:
+            add_memory(flagged, _normal(text), rowkey, ref, text, v)
+            shown.add(text)
+            if "secret" in v.categories:
+                covered.append(text)
+        elif memory_like:
+            note_invisible(invisible, rowkey, ref, text, fam.name)
+    # Secrets in any field, whatever its name or length (LangGraph copies
+    # config values like api_key into checkpoint metadata).
+    note_secrets(flagged, rowkey, leaves, covered)
+    if memory_like:
+        for ref, _, text in leaves:
+            if not any(text in t for t in shown):
+                note_invisible(invisible, rowkey, ref, text, fam.name)
 
 
 def _fam_name(schema: str, table: str) -> str:

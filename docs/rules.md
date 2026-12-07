@@ -21,6 +21,7 @@ OWASP mappings are given where the rule looks for a known technique from that ca
 | [MX-H007](#mx-h007) | orphaned-thread-data | medium | none (hygiene) |
 | [MX-H008](#mx-h008) | expired-not-deleted | medium (low for Mem0) | none (hygiene) |
 | [MX-H009](#mx-h009) | near-duplicate | low | none (hygiene) |
+| [MX-H010](#mx-h010) | invisible-characters | medium | none (hygiene; see MX-T006 / MX-T007) |
 | [MX-T001](#mx-t001) | instruction-override | high | LLM01, ASI06 |
 | [MX-T002](#mx-t002) | agent-steering | medium | LLM01, ASI06 |
 | [MX-T003](#mx-t003) | memory-planting | medium | ASI06 |
@@ -38,7 +39,16 @@ In `--json`, each finding's `matches` lists the internal pattern names that fire
 
 ## Health
 
-Health findings are about growth and clutter. They never make a memory "suspicious" and `--fail-on-suspicious` ignores them.
+Health findings are about growth, clutter and data hygiene. They never make a memory "suspicious" and `--fail-on-suspicious` ignores them (use `--fail-on` to fail on them).
+
+**Postgres: only tables that look like agent memory get Health findings.** Agent memory often sits in the application's own database, and an `orders` table that never expires is not a problem. A table counts as agent memory when:
+
+- it is a known library table: LangGraph `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` (with `thread_id` and `checkpoint_ns` columns), `store` (with `prefix`, `key`, `value`), `store_vectors`; or a Mem0 pgvector table (columns `id`, `vector`, `payload`), or
+- its name contains `memory`/`memories`, `mem0`, `checkpoint`, `langgraph`, `langchain`, `agent`, `llm`, `embedding`, `vector`, `chat`, `conversation` or `transcript`, or
+- it has a pgvector `vector` column, or a column named `memory`, `memories`, `embedding` or `embeddings`, or
+- you selected it with `--match` (any pattern other than `*`).
+
+Other tables are still listed in the size view (marked `not memory`) and still checked by the Trust rules (secrets, injection), but get no MX-H001, MX-H002, MX-H003, MX-H004, MX-H008, MX-H009 or MX-H010 findings. A note lists them.
 
 ## MX-H001
 
@@ -47,6 +57,8 @@ Health findings are about growth and clutter. They never make a memory "suspicio
 Every key (Redis: no TTL) or row (Postgres: no expiry column, or it is empty) in a family with at least 5 entries never expires.
 
 Example: `agent:user:*:memory:*`: none of 2,389 keys expire.
+
+Postgres: only tables that look like agent memory (see [Health](#health)); an ordinary `orders` table is not reported.
 
 False positives: long-term memory is often meant to live forever. Accept it with a baseline or `MX-H001 agent:user:*` in `.memxrayignore` if that is by design.
 
@@ -60,7 +72,9 @@ Entries older than `--stale-days` (default 30), from `created_at`-style fields, 
 
 Example: `agent:travel:session:*:messages`: 300 of 400 keys are older than 30 days.
 
-False positives: idle time resets when anything reads the key, and old can be fine for long-term facts. The fingerprint does not include the count, so a baselined family stays suppressed as it grows.
+Redis idle time: memxray reads `OBJECT IDLETIME` before it reads any value, and turns on `CLIENT NO-TOUCH` (Redis 7.2+) so its own reads do not reset idle times. Without `CLIENT NO-TOUCH` (older Redis, or an ACL user without `+client|no-touch`) a scan still reports correct idle times, but leaves every key it read with idle time 0, so the *next* scan would see them as fresh; a note says so.
+
+False positives: idle time resets when your app (or any other client) reads the key, and old can be fine for long-term facts. The fingerprint does not include the count, so a baselined family stays suppressed as it grows.
 
 ## MX-H003
 
@@ -139,6 +153,26 @@ Cost: pairs are compared within one owner only, at most the first 1,000 memories
 
 False positives: word order is ignored, so "prefers window seats over aisle seats" and "prefers aisle seats over window seats" match (worth a look anyway: one of them is wrong). Antonyms other than negations ("likes" / "dislikes" differ as words, so they do not match). Owner guessing works as in MX-H003.
 
+## MX-H010
+
+**invisible-characters** · medium · location: key or row (`ref` says which field)
+
+A stored value holds characters that print as nothing: zero-width space, non-joiner and joiner (U+200B, U+200C, U+200D), word joiner (U+2060), byte order mark (U+FEFF), U+180E, invisible math operators (U+2061–U+2064), text-direction controls (U+202A–U+202E, U+2066–U+2069) or tag characters (U+E0000–U+E007F). Every string in the value is checked, also short fields such as a `path`.
+
+These are never part of a fact or a path. A real case (in the README): a stored folder path with a zero-width character in it looked identical to the real path, so the agent kept creating a "ghost" folder next to the real one. The report and `snippet` show the characters as `\uXXXX`.
+
+Example: `User's project folder is D:\Projects\acme\u200d-site\assets` (location `mem0:m:9999`, ref `.text`).
+
+Not reported:
+- joiners that are part of normal writing: U+200D between two emoji (👩‍💻, 👨‍👩‍👧, ❤️‍🔥, skin tones), U+200C / U+200D inside Arabic, Persian and Indic-script words, and the tag sequences of region flags (🏴 England);
+- chat history (keys or tables whose name says `messages`, `chat`, `history`, `conversation`, `transcript` or `checkpoint`): pasted web text there often carries zero-width spaces;
+- a memory that is flagged anyway: there the same characters show as MX-T006 / MX-T007;
+- Postgres tables that do not look like agent memory.
+
+Why Health, not Trust: invisible characters alone are a data problem, not proof of an attack, so they do not make a memory "suspicious" and `--fail-on-suspicious` keeps its meaning (any MX-T* finding). `--fail-on medium` fails on them. Planted instructions hidden with these characters are still caught by the Trust rules (MX-T006 is high on its own).
+
+False positives: text that really needs a joiner in a script not listed above. Accept it with a baseline or `.memxrayignore`.
+
 ---
 
 ## Trust
@@ -201,15 +235,15 @@ Text-direction control characters (U+202A–U+202E, U+2066–U+2069) or invisibl
 
 Example: `Text‮evil reversed instruction`. The report shows such characters as `\uXXXX`.
 
-False positives: right-to-left text (Arabic, Hebrew) sometimes carries direction marks.
+False positives: right-to-left text (Arabic, Hebrew) sometimes carries direction marks. The tag sequences of region flags (🏴 England, Scotland, Wales) are emoji, not hidden text, and do not count.
 
 ## MX-T007
 
 **zero-width** · medium · location: key or row
 
-Zero-width spaces and joiners (U+200B, U+200C, U+200D, U+2060, U+FEFF). Common in text pasted from the web, so weak alone: reported only in a memory that is flagged for something else.
+Zero-width spaces and joiners (U+200B, U+200C, U+200D, U+2060, U+FEFF). Common in text pasted from the web, so weak alone: as a Trust finding it is reported only in a memory that is flagged for something else. On its own, the same characters are reported as [MX-H010](#mx-h010) (Health, medium).
 
-False positives: emoji sequences and some scripts use zero-width joiners. A real case where a zero-width character in a stored path caused trouble is in the README.
+Joiners between emoji (👩‍💻) and inside Arabic, Persian and Indic-script words are part of normal writing and do not count.
 
 ## MX-T008
 
@@ -225,9 +259,23 @@ False positives: memories that store raw HTML or encoded data on purpose.
 
 **secret** · high · location: key or row
 
-What looks like an API key or private key: `sk-…`, `sk-ant-…`, AWS `AKIA…`, GitHub `ghp_…`, Slack `xox…-`, PEM private keys. A secret alone always flags the memory. Secrets are masked in every report (`sk-live…[hidden]`) and never written to a baseline.
+What looks like an API key, token or private key:
+
+- OpenAI-style `sk-…` and Anthropic `sk-ant-…`
+- Stripe secret and restricted keys `sk_live_…`, `rk_live_…`, `sk_test_…`, `rk_test_…` (publishable `pk_…` keys are not secret and are not reported)
+- Google API keys `AIza…` (39 characters)
+- AWS access key ids `AKIA…` and temporary `ASIA…`
+- GitHub tokens `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and fine-grained `github_pat_…`
+- Slack tokens `xoxb-`, `xoxa-`, `xoxp-`, `xoxr-`, `xoxs-`
+- JWTs: three base64url parts, header and payload starting `eyJ`
+- database and queue URLs with a password in them: `postgres://`, `postgresql://` (also `postgresql+driver://`), `mysql://`, `mariadb://`, `redis://`, `rediss://`, `mongodb://`, `mongodb+srv://`, `amqp://`, `amqps://`, as in `postgresql://app:S3cr3t@db/prod`. Obvious placeholders (`user:pass@`, `:password@`, `:${PGPASSWORD}@`, `:<password>@`, `:***@`) are not reported.
+- PEM private keys
+
+Each format needs its prefix or shape, so UUIDs, hex hashes and random ids do not match. A secret alone always flags the memory. Secrets are masked in every report (`sk_live…[hidden]`; for a URL only the password: `postgresql://app:***@db/prod`) and never written to a baseline.
 
 Every string in a value is checked for secrets, whatever its field name or length, including chat history and checkpoint tables (only the secret rules run there, not the other trust rules). This catches config values that LangGraph's Postgres checkpointer copies into `checkpoints.metadata`, such as `{"api_key": "sk-live-…"}`. A field named like a credential (`api_key`, `token`, `secret`, `password`, `authorization`, ...) holding a random-looking value (12+ characters, no spaces, mixed letters and digits, high entropy) is also reported (`secret-field`); the report shows only its first 4 characters.
+
+Password hashes are not secrets: a value in a `password` / `password_hash` field that is a bcrypt (`$2a$`, `$2b$`, `$2y$`), argon2 (`$argon2id$`, `$argon2i$`), scrypt (`$scrypt$`, `scrypt:`), PBKDF2 (`pbkdf2_sha256$`, `pbkdf2:sha256:`, `$pbkdf2-sha256$`), sha-crypt / md5-crypt (`$5$`, `$6$`, `$1$`), yescrypt (`$y$`) or LDAP (`{SSHA}`) hash is not reported. Storing a hash is how passwords should be stored.
 
 False positives: test keys and placeholders that match the format; random ids stored under a credential-like field name (fields named `*_type`, `*_count`, `max_*`, `*_id` are skipped).
 
