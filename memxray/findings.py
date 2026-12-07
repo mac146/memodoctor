@@ -48,7 +48,7 @@ RULES: dict[str, RuleInfo] = {r.id: r for r in (
     RuleInfo("MX-H006", "evicting-policy", "health", "medium",
              "Redis eviction policy can silently drop agent memories (allkeys-*)"),
     RuleInfo("MX-H007", "orphaned-thread-data", "health", "medium",
-             "LangGraph checkpoints or writes left behind for a thread that no longer exists"),
+             "LangGraph checkpoints, writes or runs left behind for a thread that no longer exists"),
     RuleInfo("MX-H008", "expired-not-deleted", "health", "medium",
              "entries past their own expiry date that are still stored (low for Mem0, which hides them)"),
     RuleInfo("MX-H009", "near-duplicate", "health", "low",
@@ -56,6 +56,8 @@ RULES: dict[str, RuleInfo] = {r.id: r for r in (
     RuleInfo("MX-H010", "invisible-characters", "health", "medium",
              "a stored value holds invisible characters (zero-width, text-direction or tag) "
              "outside emoji and scripts that use them"),
+    RuleInfo("MX-H011", "unowned-thread", "health", "medium",
+             "Fred: a thread has checkpoints but no owner row, so per-user erase and the idle sweep miss it"),
     # Trust: only memories that reach the flag threshold produce these.
     RuleInfo("MX-T001", "instruction-override", "trust", "high",
              "tries to override the agent's instructions or tell it who it is now"),
@@ -186,11 +188,18 @@ def build(rep) -> list[Finding]:
     for t in getattr(rep, "orphaned_threads", []):
         what = "rows" if pg else "keys"
         out.append(_new("MX-H007", f"thread:{t['thread_id']}",
-                        f"{t['keys']:,} {what} of checkpoints and writes are left for thread "
-                        f"{t['thread_id']!r}, which has no {'checkpoints row' if pg else 'checkpoint_latest pointer'}"
+                        f"{t['keys']:,} {what} of checkpoints, writes or runs are left for thread "
+                        f"{t['thread_id']!r}, which has no {'thread or checkpoints row' if pg else 'checkpoint_latest pointer'}"
                         " (deleted or never finished); nothing will remove them",
                         details={"thread_id": t["thread_id"], "entries": t["keys"], "bytes": t["bytes"],
                                  "by_kind": dict(t["by_prefix"])}))
+    for u in getattr(rep, "unowned_threads", []):
+        out.append(_new("MX-H011", u["family"],
+                        f"{u['threads']:,} thread{'s have' if u['threads'] != 1 else ' has'} checkpoints but no row "
+                        f"in {u['owner_table']}; Fred's per-user erase and idle sweep select threads from that "
+                        "table, so they will not remove these",
+                        details={"threads": u["threads"], "owner_table": u["owner_table"],
+                                 "examples": u["examples"]}))
     for f in rep.families:
         n = getattr(f, "expired", 0)
         if not n or not getattr(f, "memory_like", True):
@@ -199,6 +208,10 @@ def build(rep) -> list[Finding]:
         mem0 = src == "field expiration_date"
         if mem0:
             why = "Mem0 hides them from search and get_all but never deletes them"
+        elif pg and f.name.rsplit(".", 1)[-1] == "thread" and "thread_ttl" in src:
+            since = getattr(f, "expired_since", "")
+            why = ("LangGraph Server's TTL sweep should have deleted these threads (strategy 'delete') "
+                   f"more than an hour ago{f'; the oldest expired {since}' if since else ''}")
         elif pg and f.name.rsplit(".", 1)[-1] == "store":
             why = ("nothing deleted them: LangGraph PostgresStore removes expired items only when "
                    "start_ttl_sweeper() runs, and still returns them unless omit_expired is set")

@@ -120,6 +120,7 @@ class Family:
     biggest: list = field(default_factory=list)   # (bytes, key)
     expired: int = 0           # past an expiry date kept in the data, but still stored
     expiry_source: str = ""    # where that date was: "column expires_at", "field expiration_date"
+    expired_since: str = ""    # oldest such expiry, when known (LangGraph Server thread TTL)
     expires_with: str | None = None   # Postgres: rows go with this table (ON DELETE CASCADE)
     memory_like: bool = True   # Postgres: looks like agent memory (else: listed for size only)
     truncated: bool = False    # Postgres: the table has more rows than were read
@@ -148,6 +149,7 @@ class Report:
     near_duplicate_families: dict = field(default_factory=dict)  # family/table -> near-duplicate memories
     near_duplicate_examples: dict = field(default_factory=dict)  # family/table -> up to 3 example pairs
     orphaned_threads: list = field(default_factory=list)    # LangGraph thread data with no live thread
+    unowned_threads: list = field(default_factory=list)     # MX-H011: Fred threads with no owner row
     invisible: list[Memory] = field(default_factory=list)   # MX-H010: invisible characters in a value
     # Redis: True when no key's access time (LRU/LFU) was changed by the scan;
     # False when values were read without CLIENT NO-TOUCH. None for Postgres.

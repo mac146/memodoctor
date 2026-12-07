@@ -140,9 +140,9 @@ def render(rep: Report, console: Console, findings: list | None = None,
     orph = by_rule.get("MX-H007", [])
     if orph:
         lines.append(f"[yellow]•[/] {tag('MX-H007', 'medium')} {sum(f.details['entries'] for f in orph):,} "
-                     f"{unit} ({_mb(sum(f.details['bytes'] for f in orph))}) of LangGraph checkpoints and writes "
-                     f"belong to {len(orph):,} thread{'s' if len(orph) != 1 else ''} that no longer exist "
-                     f"({'no checkpoints row' if pg else 'no checkpoint_latest pointer'}). Nothing will remove them.")
+                     f"{unit} ({_mb(sum(f.details['bytes'] for f in orph))}) of thread data (checkpoints, writes, runs) "
+                     f"belong to {len(orph):,} thread{'s that no longer exist' if len(orph) != 1 else ' that no longer exists'} "
+                     f"({'no thread or checkpoints row' if pg else 'no checkpoint_latest pointer'}). Nothing will remove them.")
         for f in sorted(orph, key=lambda f: -f.details["bytes"])[:5]:
             lines.append(f"    [dim]thread {escape(repr(f.details['thread_id']))}: {f.details['entries']:,} {unit}, "
                          f"{_mb(f.details['bytes'])}[/]")
@@ -169,6 +169,11 @@ def render(rep: Report, console: Console, findings: list | None = None,
             lines.append(f"    [dim]{escape(f.location)}{escape(f.ref or '')}:[/] {escape(_snippet(f.memory.text, 80))}")
         if len(inv) > 3:
             lines.append(f"    [dim]+ {len(inv) - 3} more (use --json for all)[/]")
+    for f in by_rule.get("MX-H011", []):
+        lines.append(f"[yellow]•[/] {tag('MX-H011', f.severity)} [bold]{escape(f.location)}[/]: "
+                     f"{escape(f.message)}.")
+        ex = ", ".join(repr(t) for t in f.details.get("examples", []))
+        lines.append(f"    [dim]e.g. {escape(ex)}[/]")
     for rid in ("MX-H005", "MX-H006"):
         for f in by_rule.get(rid, []):
             lines.append(f"[yellow]•[/] {tag(rid, f.severity)} {escape(f.message[0].upper() + f.message[1:])}.")

@@ -196,7 +196,7 @@ SECRETS = {
     "github server": "ghs_" + "a1B2" * 9,
     "slack": "xoxp-123456789012-abcdefABCDEF",
     "aws": "AKIAIOSFODNN7EXAMPLE",
-    "aws temporary": "ASIAIOSFODNN7EXAMPLE",
+    "aws temporary": "ASIA" + "IOSFODNN7EXAMPLE",
     "openai": "sk-proj-Q7f3Kd92LmXa81PzT0vBn4Rc6YhUe5Ws",
 }
 URLS = {
@@ -207,7 +207,7 @@ URLS = {
     "redis no user": "redis://:Tr0ub4dor-x@cache:6379/0",
     "rediss": "rediss://default:Tr0ub4dor-x@cache.example.com:6380",
     "mongodb": "mongodb://svc:hunter2zz@mongo:27017/app",
-    "mongodb srv": "mongodb+srv://svc:hunter2zz@cluster0.abc.mongodb.net/test",
+    "mongodb srv": "mongodb+srv://svc:" + "hunter2zz@cluster0.abc.mongodb.net/test",
     "amqp": "amqp://worker:g9x7Q2kk@rabbit:5672/",
 }
 

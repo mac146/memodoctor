@@ -86,7 +86,7 @@ On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 
 Postgres: memory often sits in the application's own database. Only tables that look like agent memory get Health findings: known LangGraph and Mem0 tables, tables whose name says `memory`, `agent`, `chat`, `checkpoint`, `embedding`, ... or that have a pgvector column, and any table you pick with `--match`. Other tables (`users`, `orders`) are listed for size and still checked by the Trust rules. The `--max-keys` row budget goes to agent-memory tables first and is shared fairly between tables; a `+` after the row count marks a table that was only partly read. Details: [rules reference](https://github.com/mac146/memxray/blob/main/docs/rules.md#health).
 
-Health rule IDs: `MX-H001` no expiry, `MX-H002` stale, `MX-H003` duplicate, `MX-H004` not a user fact, `MX-H005` no maxmemory, `MX-H006` eviction policy, `MX-H007` orphaned thread data, `MX-H008` expired but not deleted, `MX-H009` near-duplicate, `MX-H010` invisible characters. All `low` or `medium`.
+Health rule IDs: `MX-H001` no expiry, `MX-H002` stale, `MX-H003` duplicate, `MX-H004` not a user fact, `MX-H005` no maxmemory, `MX-H006` eviction policy, `MX-H007` orphaned thread data, `MX-H008` expired but not deleted, `MX-H009` near-duplicate, `MX-H010` invisible characters, `MX-H011` unowned thread (Fred). All `low` or `medium`.
 
 **Trust** (pattern rules on the text of each memory).
 

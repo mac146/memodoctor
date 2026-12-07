@@ -50,12 +50,55 @@ KNOWN_LAYOUTS = (
     ("langgraph", {"checkpoints", "checkpoint_blobs", "checkpoint_writes"}, {"thread_id", "checkpoint_ns"}),
     ("langgraph", {"store"}, {"prefix", "key", "value"}),
     ("langgraph", {"store_vectors"}, {"prefix", "key", "embedding"}),
+    # LangGraph Server (self-hosted langgraph-api): threads, runs and thread TTLs.
+    ("langgraph-server", {"thread"}, {"thread_id", "metadata", "values"}),
+    ("langgraph-server", {"run"}, {"run_id", "thread_id", "assistant_id"}),
+    ("langgraph-server", {"thread_ttl"}, {"thread_id", "strategy", "expires_at"}),
 )
 MEM0_COLUMNS = {"id", "vector", "payload"}
 # Other tables count as agent memory when the name says so or they hold embeddings.
 MEMORY_NAME = re.compile(r"memor(y|ies)|mem0|checkpoint|langgraph|langchain|agent|llm|embedding|vector"
                          r"|chat|conversation|transcript", re.IGNORECASE)
 MEMORY_COLUMN_NAMES = {"memory", "memories", "embedding", "embeddings"}
+
+
+def fred_role(table: str) -> tuple[str, str] | None:
+    """(prefix, suffix) for a Fred checkpoint-side table name, else None."""
+    for suffix in (FRED_CHECKPOINT, *(s for s, _ in FRED_CHILDREN)):
+        if table.endswith(suffix):
+            prefix = table[:-len(suffix)]
+            if not prefix or prefix.endswith("_"):
+                return prefix, suffix
+    return None
+
+
+def is_history(table: str) -> bool:
+    """Chat-history tables: every snapshot repeats earlier messages by design."""
+    role = fred_role(table)
+    return table in HISTORY_TABLES or bool(role and role[1] != FRED_OWNER)
+
+
+def thread_links(scanned: set, server_threads: set = frozenset()) -> list[tuple]:
+    """(schema, parent, child, join columns) for every pair of thread tables
+    that must stay consistent: a child row with no parent row is left behind.
+    server_threads: (schema, "thread") tables recognised as LangGraph Server's.
+    Pairs whose tables were not both scanned are left out."""
+    links = []
+    for schema in sorted({s_ for s_, _ in scanned}):
+        names = {t for s_, t in scanned if s_ == schema}
+        if "checkpoints" in names:
+            for child in ("checkpoint_blobs", "checkpoint_writes"):
+                links.append((schema, "checkpoints", child, ("thread_id", "checkpoint_ns")))
+        if (schema, "thread") in server_threads:     # LangGraph Server: thread is the root
+            for child in SERVER_CHILDREN:
+                links.append((schema, "thread", child, ("thread_id",)))
+        for t in sorted(names):
+            role = fred_role(t)
+            if role and role[1] == FRED_CHECKPOINT:
+                for suffix, per_ns in FRED_CHILDREN:
+                    links.append((schema, t, role[0] + suffix,
+                                  ("thread_id", "checkpoint_ns") if per_ns else ("thread_id",)))
+    return [ln for ln in links if (ln[0], ln[2]) in scanned]
 
 
 def memory_kind(table: str, cols: dict) -> tuple[str | None, str | None]:
@@ -66,6 +109,8 @@ def memory_kind(table: str, cols: dict) -> tuple[str | None, str | None]:
     for lib, tables, need in KNOWN_LAYOUTS:
         if table in tables and need <= names:
             return lib, None
+    if fred_role(table) and "thread_id" in names:
+        return "fred", None
     if MEM0_COLUMNS <= names:
         return "mem0", None
     if MEMORY_NAME.search(table):
@@ -75,16 +120,37 @@ def memory_kind(table: str, cols: dict) -> tuple[str | None, str | None]:
     return None, None
 
 
-# LangGraph Postgres: blobs and writes whose (thread_id, checkpoint_ns) has no
-# checkpoints row any more. Read-only; one query per child table, looking at
-# no more than {cap} child rows (the parent lookup uses its primary key).
+# Thread data left behind: child rows whose thread (or thread + namespace) has
+# no parent row any more. Read-only; one query per child table, looking at no
+# more than {cap} child rows (the parent lookup uses its primary key or index).
 ORPHAN_SQL = """
-    SELECT x.thread_id, count(*), coalesce(sum(x.sz), 0)
-    FROM (SELECT t.thread_id, t.checkpoint_ns, pg_column_size(t.*) AS sz FROM {child} t LIMIT {cap}) x
-    WHERE NOT EXISTS (SELECT 1 FROM {parent} c
-                      WHERE c.thread_id = x.thread_id AND c.checkpoint_ns = x.checkpoint_ns)
+    SELECT x.thread_id::text, count(*), coalesce(sum(x.sz), 0)
+    FROM (SELECT {cols}, pg_column_size(t.*) AS sz FROM {child} t LIMIT {cap}) x
+    WHERE NOT EXISTS (SELECT 1 FROM {parent} c WHERE {match})
     GROUP BY x.thread_id"""
 COUNT_UP_TO_SQL = "SELECT count(*) FROM (SELECT 1 FROM {child} LIMIT {cap}) s"
+
+# Fred (ThalesGroup/fred, weaver branch, migration b8c9d0e1f2a3): LangGraph
+# checkpoint tables under a configurable prefix ("v2_" in that migration),
+# plus a per-thread owner row that per-user erase and the idle sweep select from.
+FRED_CHECKPOINT = "langgraph_checkpoint"
+FRED_CHILDREN = (("langgraph_checkpoint_blob", True), ("langgraph_checkpoint_write", True),
+                 ("checkpoint_hitl_claim", True), ("checkpoint_thread_owner", False))  # (suffix, per namespace)
+FRED_OWNER = "checkpoint_thread_owner"
+# Threads with checkpoints but no owner row (bounded like the orphan check).
+UNOWNED_SQL = """
+    SELECT x.thread_id::text FROM (SELECT DISTINCT thread_id FROM {parent} LIMIT {cap}) x
+    WHERE NOT EXISTS (SELECT 1 FROM {owner} o WHERE o.thread_id = x.thread_id)"""
+
+# LangGraph Server (langchain/langgraph-api image, storage migrations 35-60):
+# run and checkpoint tables lost their foreign key to thread (migrations 45, 46),
+# so the server's own code must delete them; thread_ttl keeps its cascade.
+SERVER_CHILDREN = ("checkpoints", "checkpoint_blobs", "checkpoint_writes", "run")
+TTL_GRACE = "1 hour"     # the TTL sweep runs periodically; only report threads well past it
+EXPIRED_THREADS_SQL = """
+    SELECT count(*), min(expires_at) FROM (SELECT expires_at FROM {ttl}
+        WHERE strategy = 'delete' AND expires_at < (now() AT TIME ZONE 'UTC') - interval {grace}
+        LIMIT {cap}) s"""
 
 # Foreign keys whose rows are deleted with the parent row (ON DELETE CASCADE).
 CASCADE_SQL = """
@@ -216,6 +282,7 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
     dupes: dict[str, dict[str, int]] = defaultdict(dict)
     near: dict[str, dict] = {}
     orphan_threads: dict[str, dict] = {}
+    unowned: list[dict] = []
     libraries: set[str] = set()
     count = 0
     partial: list[str] = []       # tables read only in part
@@ -251,11 +318,14 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
             columns[(s_, t_)].append((c, dt, udt))
 
         info = []
+        server_threads = set()
         for schema, table, size, est in tables:
             cols = columns.get((schema, table), [])
             lib, why = memory_kind(table, {c: udt for c, _, udt in cols})
             if lib:
                 libraries.add(lib)
+            if lib == "langgraph-server" and table == "thread":
+                server_threads.add((schema, table))
             info.append({"key": (schema, table), "size": size, "estimate": est, "cols": cols,
                          "memory_like": bool(lib or why or selected)})
         info = read_order(info)
@@ -333,34 +403,85 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
                 est = t["estimate"]
                 partial.append(f"{fam.name} ({fam.keys:,} of {'about ' + format(est, ',') if est > fam.keys else 'more'} rows)")
 
-        # Thread data left behind (LangGraph PostgresSaver), per thread.
+        # Thread data left behind, per thread: LangGraph PostgresSaver, Fred, LangGraph Server.
         scanned = {t["key"] for t in info}
-        for schema in sorted({s_ for s_, _ in scanned}):
-            if (schema, "checkpoints") not in scanned:
+        fams_by_key = {t["key"]: f for t, f in zip(info, families)}
+        left_behind: dict[tuple, tuple] = {}    # (thread, child) -> (rows, bytes)
+        for schema, parent, child, keys in thread_links(scanned, server_threads):
+            try:
+                with conn.transaction():
+                    cur.execute(sql.SQL(ORPHAN_SQL).format(
+                        cols=sql.SQL(", ").join(sql.SQL("t.{}").format(sql.Identifier(k)) for k in keys),
+                        match=sql.SQL(" AND ").join(sql.SQL("c.{0} = x.{0}").format(sql.Identifier(k))
+                                                    for k in keys),
+                        child=sql.Identifier(schema, child), parent=sql.Identifier(schema, parent),
+                        cap=sql.Literal(ORPHAN_ROW_CAP)))
+                    rows = cur.fetchall()
+                    cur.execute(sql.SQL(COUNT_UP_TO_SQL).format(
+                        child=sql.Identifier(schema, child), cap=sql.Literal(ORPHAN_ROW_CAP + 1)))
+                    if cur.fetchone()[0] > ORPHAN_ROW_CAP:
+                        notes.append(f"orphaned thread check looked at the first "
+                                     f"{ORPHAN_ROW_CAP:,} rows of {_fam_name(schema, child)} only.")
+            except psycopg.errors.QueryCanceled:
+                notes.append(f"orphaned thread check skipped for {_fam_name(schema, child)} "
+                             f"(against {_fam_name(schema, parent)}): it hit the {STATEMENT_TIMEOUT} "
+                             "statement timeout.")
                 continue
-            for child in ("checkpoint_blobs", "checkpoint_writes"):
-                if (schema, child) not in scanned:
-                    continue
-                try:
-                    with conn.transaction():
-                        cur.execute(sql.SQL(ORPHAN_SQL).format(
-                            child=sql.Identifier(schema, child), parent=sql.Identifier(schema, "checkpoints"),
-                            cap=sql.Literal(ORPHAN_ROW_CAP)))
-                        rows = cur.fetchall()
-                        cur.execute(sql.SQL(COUNT_UP_TO_SQL).format(
-                            child=sql.Identifier(schema, child), cap=sql.Literal(ORPHAN_ROW_CAP + 1)))
-                        if cur.fetchone()[0] > ORPHAN_ROW_CAP:
-                            notes.append(f"orphaned LangGraph thread check looked at the first "
-                                         f"{ORPHAN_ROW_CAP:,} rows of {_fam_name(schema, child)} only.")
-                except psycopg.errors.QueryCanceled:
-                    notes.append(f"orphaned LangGraph thread check skipped for {_fam_name(schema, child)}: "
-                                 f"it hit the {STATEMENT_TIMEOUT} statement timeout.")
-                    continue
-                for tid, n, nbytes in rows:
-                    o = orphan_threads.setdefault(tid, {"thread_id": tid, "keys": 0, "bytes": 0, "by_prefix": {}})
-                    o["keys"] += n
-                    o["bytes"] += int(nbytes)
-                    o["by_prefix"][child] = o["by_prefix"].get(child, 0) + n
+            for tid, n, nbytes in rows:
+                # A child can be checked against two parents (LangGraph Server: checkpoints
+                # and thread); count its rows once, keeping the larger finding.
+                k = (tid, _fam_name(schema, child))
+                if n > left_behind.get(k, (0, 0))[0]:
+                    left_behind[k] = (n, int(nbytes))
+        for (tid, child), (n, nbytes) in left_behind.items():
+            o = orphan_threads.setdefault(tid, {"thread_id": tid, "keys": 0, "bytes": 0, "by_prefix": {}})
+            o["keys"] += n
+            o["bytes"] += nbytes
+            o["by_prefix"][child] = n
+
+        # Fred: threads whose checkpoints have no owner row.
+        for schema, table in sorted(scanned):
+            role = fred_role(table)
+            owner = (schema, role[0] + FRED_OWNER) if role else None
+            if not role or role[1] != FRED_CHECKPOINT or owner not in scanned:
+                continue
+            try:
+                with conn.transaction():
+                    cur.execute(sql.SQL(UNOWNED_SQL).format(
+                        parent=sql.Identifier(schema, table), owner=sql.Identifier(*owner),
+                        cap=sql.Literal(ORPHAN_ROW_CAP)))
+                    tids = [r[0] for r in cur.fetchall()]
+            except psycopg.errors.QueryCanceled:
+                notes.append(f"unowned thread check skipped for {_fam_name(schema, table)}: "
+                             f"it hit the {STATEMENT_TIMEOUT} statement timeout.")
+                continue
+            if tids:
+                unowned.append({"family": _fam_name(schema, table), "owner_table": _fam_name(*owner),
+                                "threads": len(tids), "examples": sorted(tids)[:5]})
+
+        # LangGraph Server: threads past a 'delete' TTL that are still stored.
+        for schema, table in sorted(server_threads):
+            ttl = (schema, "thread_ttl")
+            if ttl not in scanned:
+                continue
+            try:
+                with conn.transaction():
+                    cur.execute(sql.SQL(EXPIRED_THREADS_SQL).format(
+                        ttl=sql.Identifier(*ttl), grace=sql.Literal(TTL_GRACE),
+                        cap=sql.Literal(ORPHAN_ROW_CAP)))
+                    n, oldest = cur.fetchone()
+            except psycopg.errors.QueryCanceled:
+                notes.append(f"expired thread check skipped for {_fam_name(*ttl)}: "
+                             f"it hit the {STATEMENT_TIMEOUT} statement timeout.")
+                continue
+            # Reported on the thread table; thread_ttl's own expires_at also covers
+            # 'keep_latest' TTLs and the sweep's grace period, so it is not counted.
+            fams_by_key[ttl].expired = 0
+            fam = fams_by_key[(schema, table)]
+            if n:
+                fam.expired = n
+                fam.expiry_source = f"column {_fam_name(*ttl)}.expires_at"
+                fam.expired_since = oldest.strftime("%Y-%m-%d %H:%M UTC") if oldest else ""
 
         # Tables whose rows are deleted with another scanned table's rows.
         cur.execute(CASCADE_SQL)
@@ -415,6 +536,7 @@ def scan_pg(url: str, match: str = "*", max_keys: int = 100_000,
         duplicate_families=duplicate_families(groups, lambda rowkey: rowkey.split(" [", 1)[0]),
         near_duplicate_families=near_fams, near_duplicate_examples=near_examples,
         orphaned_threads=sorted(orphan_threads.values(), key=lambda t: (-t["bytes"], t["thread_id"])),
+        unowned_threads=unowned,
         invisible=sorted(invisible.values(), key=lambda m: m.key),
     )
 
@@ -477,13 +599,13 @@ def _read_row(fam, row, fields, pk, expiry, tcol, table, memory_like, stale_days
         text = text.strip()
         if not text or _looks_binary(text) or _HASH_OR_UUID.match(text):
             continue
-        if memory_like and (len(text) >= 12 and table not in HISTORY_TABLES
+        if memory_like and (len(text) >= 12 and not is_history(table)
                             and _leaf(ref) in TEXT_FIELDS):
             h = hashlib.sha1((owner + "|" + _normal(text)).encode()).hexdigest()
             dupes[h][rowkey] = len(text.encode())
             if table not in INDEX_TABLES and not _TRANSCRIPT.search(fam.name):
                 note_near(near, owner, rowkey, text)
-        if memory_like and table not in HISTORY_TABLES:
+        if memory_like and not is_history(table):
             note_not_fact(not_facts, rowkey, ref, text, fam.name)
         v = detect.check(text)
         if judge is not None:

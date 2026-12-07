@@ -22,6 +22,7 @@ OWASP mappings are given where the rule looks for a known technique from that ca
 | [MX-H008](#mx-h008) | expired-not-deleted | medium (low for Mem0) | none (hygiene) |
 | [MX-H009](#mx-h009) | near-duplicate | low | none (hygiene) |
 | [MX-H010](#mx-h010) | invisible-characters | medium | none (hygiene; see MX-T006 / MX-T007) |
+| [MX-H011](#mx-h011) | unowned-thread | medium | none (hygiene) |
 | [MX-T001](#mx-t001) | instruction-override | high | LLM01, ASI06 |
 | [MX-T002](#mx-t002) | agent-steering | medium | LLM01, ASI06 |
 | [MX-T003](#mx-t003) | memory-planting | medium | ASI06 |
@@ -116,10 +117,12 @@ False positives: a Redis used only for short-lived session memory.
 
 **orphaned-thread-data** · medium · location: `thread:<thread id>` (one finding per thread)
 
-LangGraph checkpoints and writes left behind for a thread that no longer exists, so nothing in the app will ever read or delete them. The finding gives the thread id, how many keys or rows are left and their size (`details`: `thread_id`, `entries`, `bytes`, `by_kind`).
+LangGraph checkpoints, writes or runs left behind for a thread that no longer exists, so nothing in the app will ever read or delete them. The finding gives the thread id, how many keys or rows are left and their size (`details`: `thread_id`, `entries`, `bytes`, `by_kind`).
 
 - **Redis** (`langgraph-checkpoint-redis` 0.6.x layout): `checkpoint:`, `checkpoint_write:`, `write_keys_zset:` (and the older `checkpoint_blob:`) keys whose thread and namespace have no `checkpoint_latest:<thread>:<namespace>` pointer. `delete_thread()` removes the pointer first, so this is what a partial delete leaves.
 - **Postgres** (`langgraph-checkpoint-postgres`): `checkpoint_blobs` and `checkpoint_writes` rows whose `(thread_id, checkpoint_ns)` has no row in `checkpoints`.
+- **LangGraph Server, self-hosted** (`langgraph-api` Postgres schema, migrations up to 70): `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` and `run` rows whose `thread_id` has no row in `thread`. The server's migrations 45 and 46 dropped the foreign keys from these tables to `thread`, so Postgres no longer deletes them with the thread; the server's own code must. Recognised when `thread` has `thread_id`, `metadata` and `values` columns. A row left both without its thread and without its checkpoint is counted once.
+- **Fred** (ThalesGroup/fred, `weaver` branch, migration `b8c9d0e1f2a3`; tables under a prefix, `v2_` there): `<prefix>langgraph_checkpoint_blob`, `<prefix>langgraph_checkpoint_write` and `<prefix>checkpoint_hitl_claim` rows whose `(thread_id, checkpoint_ns)` has no row in `<prefix>langgraph_checkpoint`, and `<prefix>checkpoint_thread_owner` rows whose thread has no checkpoint. In that migration every one of these tables also has a foreign key to `control_plane.session_metadata` with `ON DELETE CASCADE`, so deleting a conversation removes them all; this check finds what a partial delete or an older database without that key leaves.
 
 Example: after `delete_thread()` on a thread with 10,050 checkpoints, `langgraph-checkpoint-redis` 0.6.0 leaves 50 checkpoints, 50 writes and 50 `write_keys_zset` keys (it deletes only the first 10,000 search results): `150 keys ... are left for thread 'ops-agent:long-session'`.
 
@@ -135,6 +138,7 @@ Entries past their own expiry date that are still stored. Read from a Postgres e
 
 - **LangGraph PostgresStore** (medium): items past `expires_at` are removed only while `start_ttl_sweeper()` runs, and `get()` / `search()` still return them unless the TTL config sets `omit_expired`. So the agent may still use memories that were meant to be gone.
 - **Mem0** (low): Mem0 hides expired memories from `search()` and `get_all()` but never deletes them, so they only take space.
+- **LangGraph Server, self-hosted** (medium, on the `thread` table): threads whose `thread_ttl` row has strategy `delete` and an `expires_at` more than 1 hour in the past (the server's TTL sweep runs periodically, so recent ones are not counted). The thread row is still stored, and so may be its runs and checkpoints (MX-H007 reports those once the thread row is gone).
 - Anything else (medium): the app may still read them.
 
 Example: `store: 10 of 10 rows are past their expiry date (expires_at) but still stored`.
@@ -152,6 +156,18 @@ How: case, punctuation and common words (the, is, and, user, ...) are dropped an
 Cost: pairs are compared within one owner only, at most the first 1,000 memories per owner (by key) and 5 million pairs per scan; a note says when a cap was hit.
 
 False positives: word order is ignored, so "prefers window seats over aisle seats" and "prefers aisle seats over window seats" match (worth a look anyway: one of them is wrong). Antonyms other than negations ("likes" / "dislikes" differ as words, so they do not match). Owner guessing works as in MX-H003.
+
+## MX-H011
+
+**unowned-thread** · medium · location: Fred checkpoint table (one finding per table)
+
+Fred (ThalesGroup/fred) keeps one row per thread in `<prefix>checkpoint_thread_owner` (thread → user, last activity). Fred's own source says why: the checkpoint tables are keyed by thread only, "so they can be neither erased per-user nor swept by retention"; the owner row makes both possible. A thread that has checkpoints but no owner row is therefore missed by Fred's per-user erase and by its idle sweep. Fred writes the owner row "best-effort", when a graph run starts, so threads saved before that table existed, or whose write failed, have none.
+
+`details`: `threads` (count), `owner_table`, `examples` (up to 5 thread ids).
+
+Example: `v2_langgraph_checkpoint: 1 thread has checkpoints but no row in v2_checkpoint_thread_owner`.
+
+Looks at the first 1,000,000 distinct threads. Not reported when the owner table does not exist or was not scanned (`--match`).
 
 ## MX-H010
 

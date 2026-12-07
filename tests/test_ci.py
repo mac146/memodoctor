@@ -132,6 +132,7 @@ EXPECTED_RULES = {
     "MX-H008": ("expired-not-deleted", "health", "medium"),
     "MX-H009": ("near-duplicate", "health", "low"),
     "MX-H010": ("invisible-characters", "health", "medium"),
+    "MX-H011": ("unowned-thread", "health", "medium"),
     "MX-T001": ("instruction-override", "trust", "high"),
     "MX-T002": ("agent-steering", "trust", "medium"),
     "MX-T003": ("memory-planting", "trust", "medium"),

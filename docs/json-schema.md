@@ -32,6 +32,7 @@
 | `near_duplicate_families` | object | family or table name → memories that repeat another one in other words (MX-H009; new after 0.2.0) |
 | `near_duplicate_examples` | object | family or table name → up to 3 example pairs `[key_a, text_a, key_b, text_b]`, texts shortened and secrets masked (new after 0.2.0) |
 | `orphaned_threads` | array of object | LangGraph threads with data left and no live thread (MX-H007): `thread_id`, `keys` (keys or rows), `bytes`, `by_prefix` (key prefix or table → count) (new after 0.2.0) |
+| `unowned_threads` | array of object | Fred checkpoint tables with threads that have no owner row (MX-H011): `family`, `owner_table`, `threads` (count), `examples` (up to 5 thread ids) (new after 0.4.0) |
 | `invisible` | array of [memory](#memory) | values holding invisible characters (MX-H010; not filtered by baseline) (new after 0.3.0) |
 | `access_times_unchanged` | bool or null | Redis: `true` when the scan changed no key's last-access time (`CLIENT NO-TOUCH` on, or `--no-content`), `false` when values were read without it; `null` for Postgres (new after 0.3.0) |
 | `notes` | array of string | remarks about the scan |

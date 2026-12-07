@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.0 (2026-12-07)
+
+- **Postgres: two more thread layouts for the deletion checks.** Table definitions taken from each project's own migrations, tested on a real Postgres 17.
+  - **Self-hosted LangGraph Server** (`langgraph-api` schema): `MX-H007` now also finds `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` and `run` rows whose `thread` row is gone. The server's migrations 45 and 46 dropped these tables' foreign keys to `thread`, so Postgres no longer deletes them with the thread. `MX-H008` reports threads whose `delete` TTL (`thread_ttl`) ran out more than an hour ago but are still stored. `keep_latest` TTLs and the TTL sweep's grace period are not counted. A row checked against both its thread and its checkpoint is counted once.
+  - **Fred** (ThalesGroup/fred, `weaver` branch; tables under a prefix such as `v2_`): recognised as chat history (no false duplicates). `MX-H007` finds blob, write, HITL-claim and owner rows whose checkpoints are gone. New Health rule `MX-H011` unowned-thread (medium) finds threads that have checkpoints but no `checkpoint_thread_owner` row, which Fred's per-user erase and idle sweep cannot reach. Fred's `ON DELETE CASCADE` to `control_plane.session_metadata` is shown as each table's deletion path.
+
 ## 0.4.0 (2026-12-07)
 
 - **Redis: scans no longer change key access times, and staleness works.** Before, values were read before `OBJECT IDLETIME`, so every key whose value was read had an idle time of about 0: `MX-H002` (older than `--stale-days`) never fired from idle time, and each scan made the whole instance look freshly used to Redis's LRU/LFU eviction. Now memxray reads `OBJECT IDLETIME` together with `TYPE`/`PTTL`/`MEMORY USAGE` (none of which touch a key) before any value, and turns on `CLIENT NO-TOUCH` (Redis 7.2+) for its own connections so value reads leave access times alone. If `CLIENT NO-TOUCH` is refused, the scan goes on with a note and the report says access times changed. Checked command by command on Redis 8.12 (`bench/real/redis_touch_probe.py`). The read-only ACL in `docs/readonly-setup.md` now includes `+client|no-touch`; SECURITY.md explains the access-time behaviour. New `access_times_unchanged` in `--json`.
