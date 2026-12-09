@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.6.0 (2026-12-09)
+
+- **New command `memxray verify-deleted`**: checks that specific deleted thread or user ids are really gone from a database. Give it files with the ids (`--thread-ids`, `--user-ids`, one per line) and the URL of any copy (live, replica, restored backup). It lists every table or key family where an id still has rows or keys, with counts, plus what it searched, what it could not search and what it does not cover (other copies, Postgres dead rows before `VACUUM`, write-ahead log). Postgres: typed `thread_id`/`user_id` columns, `user_id`/`userId`/`owner` in JSON columns of memory tables, LangGraph store namespaces. Redis: LangGraph checkpoint/write/blob keys (exact thread id, so `a` does not claim `a:b`'s keys), Mem0 hashes, JSON documents. Read-only like `scan`. Exit 0 none found, 1 found, 2 could not run, 3 incomplete (timeout, no permission, `--max-keys` reached). `--json` adds the memxray version, time and id counts for keeping as a record. Tested on our own planted data in Postgres 17 and Redis 8.
+- README: new Deletion section listing `MX-H007`, `MX-H008` and `MX-H011`.
+
 ## 0.5.0 (2026-12-07)
 
 - **Postgres: two more thread layouts for the deletion checks.** Table definitions taken from each project's own migrations, tested on a real Postgres 17.

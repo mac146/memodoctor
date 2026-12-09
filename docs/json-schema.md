@@ -153,3 +153,22 @@ Written by `--write-baseline FILE`, read by `--baseline FILE`. It holds no memor
 ```
 
 `reason` is free text for your team ("test fixture", "accepted until 2027-01"). Rewriting the baseline with `--write-baseline` keeps the reasons of fingerprints that are still found. Only `fingerprint` is used for matching.
+
+## verify-deleted
+
+`memxray verify-deleted URL --thread-ids FILE --user-ids FILE --json` prints one object:
+
+| field | meaning |
+|---|---|
+| `tool`, `tool_version`, `command` | `"memxray"`, the memxray version, `"verify-deleted"` |
+| `checked_at` | when the check ran (UTC, ISO 8601) |
+| `url`, `backend` | the URL with the password hidden; `"postgres"` or `"redis"` |
+| `ids` | how many ids were given: `{"thread": n, "user": n}` |
+| `verdict` | `"none-found"` (exit 0), `"residue"` (exit 1) or `"incomplete"` (exit 3) |
+| `found` | one entry per id and place: `kind` (`thread`/`user`), `id`, `location` (table or key family), `via` (column, JSON path or key name), `count`, `unit` (`rows`/`keys`) |
+| `ids_with_residue` | how many distinct ids were found: `{"thread": n, "user": n}` |
+| `checked` | every check that finished: `location`, `kind`, `via` |
+| `not_checked` | places that were not searched, with `why` |
+| `incomplete` | checks that could not finish (timeout, permission, key limit), with `why` |
+| `not_covered` | what this kind of check cannot see (other copies, dead rows, write-ahead log) |
+| `seconds` | how long it took |

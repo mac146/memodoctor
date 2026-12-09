@@ -266,8 +266,17 @@ def main(argv: list[str] | None = None) -> int:
                         "and exit with code 0")
     s.add_argument("--ignore-file", metavar="FILE",
                    help=f"fingerprints or rule IDs to ignore (default: {DEFAULT_IGNORE_FILE} if present)")
+    v = sub.add_parser("verify-deleted",
+                       help="check that deleted threads or users left nothing behind (read-only)")
+    v.add_argument("url", help="the store to check: live database, replica, or a restored backup")
+    v.add_argument("--thread-ids", metavar="FILE", help="file with deleted thread ids, one per line")
+    v.add_argument("--user-ids", metavar="FILE", help="file with deleted user ids, one per line")
+    v.add_argument("--max-keys", type=int, default=1_000_000, help="Redis: stop after this many keys")
+    v.add_argument("--json", action="store_true", help="print the result as JSON")
     ap.add_argument("--version", action="version", version=f"memxray {__version__}")
     a = ap.parse_args(argv)
+    if a.cmd == "verify-deleted":
+        return _verify_deleted(a)
 
     # Read baseline and ignore file before scanning, so a typo fails fast.
     try:
@@ -364,3 +373,63 @@ def to_json(rep: Report, kept: list, dropped: list, fail_on: str | None = None,
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _verify_deleted(a) -> int:
+    """memxray verify-deleted: exit 0 none found, 1 residue, 2 could not run, 3 incomplete."""
+    from .scan import _redact
+    from .verify import JournalError, exit_code, load_ids, verify_pg, verify_redis
+    if not (a.thread_ids or a.user_ids):
+        print("memxray: give --thread-ids FILE and/or --user-ids FILE", file=sys.stderr)
+        return 2
+    try:
+        tids = load_ids(a.thread_ids) if a.thread_ids else []
+        uids = load_ids(a.user_ids) if a.user_ids else []
+    except JournalError as e:
+        print(f"memxray: {e}", file=sys.stderr)
+        return 2
+    try:
+        if a.url.startswith(("postgres://", "postgresql://")):
+            res = verify_pg(a.url, tids, uids)
+        else:
+            res = verify_redis(a.url, tids, uids, max_keys=a.max_keys)
+    except Exception as e:
+        if type(e).__module__.split(".")[0] in ("redis", "psycopg", "socket", "builtins") \
+                and not isinstance(e, (KeyboardInterrupt, AssertionError, TypeError, AttributeError)):
+            print(f"memxray: could not check {_redact(a.url)}: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
+        raise
+    if a.json:
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        render_verify(res, Console())
+    return exit_code(res)
+
+
+def render_verify(res: dict, console: Console) -> None:
+    ids = " and ".join(f"{n:,} {k} id{'s' if n != 1 else ''}" for k, n in res["ids"].items() if n)
+    console.print(f"[bold]memxray verify-deleted[/] {res['tool_version']} · {escape(res['url'])} · "
+                  f"{res['checked_at']} · {ids}")
+    verdict = res["verdict"]
+    if verdict == "residue":
+        w = res["ids_with_residue"]
+        who = " and ".join(f"{n:,} {k} id{'s' if n != 1 else ''}" for k, n in w.items() if n)
+        console.print(f"[bold red]RESIDUE[/]: data is still stored for {who}.")
+        for f in res["found"]:
+            unit = f["unit"] if f["count"] != 1 else f["unit"].rstrip("s")
+            console.print(f"  {f['kind']} {escape(repr(f['id']))}: {f['count']:,} {unit} in "
+                          f"[bold]{escape(f['location'])}[/] ({escape(f['via'])})")
+    elif verdict == "incomplete":
+        console.print("[bold yellow]INCOMPLETE[/]: nothing found, but not every check finished, so this "
+                      "does not show the data is gone.")
+    else:
+        console.print("[bold green]NONE FOUND[/] in the places listed below.")
+    for x in res["incomplete"]:
+        console.print(f"  [yellow]not finished:[/] {escape(x['location'])} ({escape(x['via'])}): {escape(x['why'])}")
+    places = sorted({c["location"] for c in res["checked"]})
+    console.print(f"[dim]Searched {len(places):,} table{'s' if len(places) != 1 else ''} or key families "
+                  f"({len(res['checked']):,} checks): " + escape(", ".join(places)[:600]) + "[/]")
+    for x in res["not_checked"]:
+        console.print(f"[dim]Not searched: {escape(x['location'])} ({escape(x['why'])})[/]")
+    console.print(f"[dim]{escape(res['not_covered'])}[/]")
+

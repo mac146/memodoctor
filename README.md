@@ -78,8 +78,6 @@ On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 - % older than N days (from `created_at`-style fields, otherwise Redis idle time, read before memxray reads the value; with `CLIENT NO-TOUCH` on Redis 7.2+ the scan itself leaves idle times unchanged)
 - duplicate memories (same text stored more than once for the same owner)
 - near-duplicate memories: the same fact stored again in other words ("is vegetarian and prefers aisle seats" / "prefers aisle seats and is vegetarian"); "is not vegetarian" never matches "is vegetarian"
-- LangGraph thread data left behind after the thread was deleted (checkpoints and writes with no live thread), listed per thread
-- entries past their own expiry date that nothing deleted (LangGraph PostgresStore with no TTL sweeper, expired Mem0 memories)
 - memories that are not facts about the user: tool output (error pages, stack traces, server health numbers), repeated job receipts ("report sent successfully"), the assistant talking about itself ("I've noted that..."), pasted tables and documents. Low risk, shown under Health, never counted as suspicious. Chat history keys and tables are skipped.
 - invisible characters (zero-width, text-direction or tag characters) in a stored value, such as the folder path in the [real example](#why) above. Joiners inside emoji (👩‍💻) and in Arabic or Indic words are not counted. Medium; a Health finding, so `--fail-on-suspicious` does not fail on it, `--fail-on medium` does.
 - Redis only: no `maxmemory` limit, or an eviction policy that can silently drop memories
@@ -87,6 +85,23 @@ On Windows, if the output shows broken characters, set `PYTHONIOENCODING=utf-8`.
 Postgres: memory often sits in the application's own database. Only tables that look like agent memory get Health findings: known LangGraph and Mem0 tables, tables whose name says `memory`, `agent`, `chat`, `checkpoint`, `embedding`, ... or that have a pgvector column, and any table you pick with `--match`. Other tables (`users`, `orders`) are listed for size and still checked by the Trust rules. The `--max-keys` row budget goes to agent-memory tables first and is shared fairly between tables; a `+` after the row count marks a table that was only partly read. Details: [rules reference](https://github.com/mac146/memxray/blob/main/docs/rules.md#health).
 
 Health rule IDs: `MX-H001` no expiry, `MX-H002` stale, `MX-H003` duplicate, `MX-H004` not a user fact, `MX-H005` no maxmemory, `MX-H006` eviction policy, `MX-H007` orphaned thread data, `MX-H008` expired but not deleted, `MX-H009` near-duplicate, `MX-H010` invisible characters, `MX-H011` unowned thread (Fred). All `low` or `medium`.
+
+**Deletion** (did deleted or expired memory really go away?):
+- `MX-H007` thread data left behind after its thread was deleted, listed per thread with row or key counts: LangGraph checkpoints, writes and blobs (Redis and Postgres), runs and checkpoints of a self-hosted LangGraph Server whose `thread` row is gone (its schema has no foreign key to remove them), and Fred's checkpoint, write, approval-claim and owner rows
+- `MX-H008` entries past their own expiry date that nothing deleted: LangGraph PostgresStore with no TTL sweeper, expired Mem0 memories, LangGraph Server threads more than an hour past a `delete` TTL
+- `MX-H011` Fred threads with checkpoints but no owner row, which Fred's per-user erase and idle sweep cannot reach
+- tables that Postgres deletes together with a parent row (`ON DELETE CASCADE`) are shown with that parent, so you can see each table's deletion path
+
+Each of these has a test that plants the leftover through the library's normal delete path and checks the finding fires, and a clean case that checks it does not. A scan shows what is still stored in the database you point it at, at that moment; it does not cover replicas, backups or files outside the database. Details: [rules reference](https://github.com/mac146/memxray/blob/main/docs/rules.md#mx-h007).
+
+**Check that specific deleted ids are gone** (`verify-deleted`): give memxray the thread or user ids you deleted, one per line, and point it at any copy of the data (the live database, a replica, a restored backup):
+
+```bash
+memxray verify-deleted postgresql://user:pass@host/db --thread-ids deleted_threads.txt --user-ids deleted_users.txt
+memxray verify-deleted redis://localhost:6379/0 --user-ids deleted_users.txt --json > evidence.json
+```
+
+It reports every table or key family where an id still has rows or keys, with counts, and lists what it searched, what it could not search and what it does not cover. Postgres: `thread_id` and `user_id` columns (also `uuid` and integer ones), `user_id`/`userId`/`owner` in JSON columns of memory tables (Mem0 `payload`), and LangGraph store namespaces (`memories.<user>`). Redis: LangGraph checkpoint, write and blob keys, Mem0 hashes and JSON documents with a `user_id` (also under `metadata`). Strings, lists and sets that are not part of these layouts are listed as not searched. Same read-only access as `scan`. The result has the memxray version, the time, the URL (password hidden) and the number of ids, so you can keep it as a record. It does not search Postgres dead rows before `VACUUM`, the write-ahead log or files outside the database. Exit code 0: nothing found; 1: something found; 3: a check could not finish (timeout, no permission, or `--max-keys`, default 1,000,000, reached), so "nothing found" cannot be claimed.
 
 **Trust** (pattern rules on the text of each memory).
 
@@ -170,12 +185,14 @@ On public prompt-injection data it has never seen, the rules catch 63% of Lakera
 - **Redis access times:** on Redis older than 7.2, or with an ACL user without `+client|no-touch`, reading values updates the keys' last-access time (used for LRU/LFU eviction). memxray says so in the report; `--no-content` avoids it. See [SECURITY.md](https://github.com/mac146/memxray/blob/main/SECURITY.md).
 - **Postgres row budget:** big tables are read only in part (the first rows in storage order, up to their share of `--max-keys`); the report marks them.
 - **Tested only on invented data**, not on real production memory.
-- **Memory libraries checked** (by writing data with the real library, then scanning it):
+- **Memory libraries checked** (by writing data with the real library, then scanning it; for LangGraph Server and Fred, by building their real schema and filling it with test data):
 
   | library | Redis | Postgres |
   |---|---|---|
   | LangGraph checkpointer + store | `langgraph-checkpoint-redis` 0.6.0 | `langgraph-checkpoint-postgres` 3.2.1 |
   | Mem0 | `mem0ai` 2.2.1 (needs `redisvl` 0.27.2 or older) | `mem0ai` 2.2.1, pgvector |
+  | LangGraph Server, self-hosted | | schema from the `langchain/langgraph-api` image (all 70 storage migrations applied), test data |
+  | Fred (ThalesGroup/fred, `weaver`) | | tables from Fred's own migration, test data |
 
   Other layouts are read generically (Redis: any key; Postgres: every text, JSON and binary column), but have not been checked. Redis Agent Memory Server was not checked: it is deprecated in favour of Redis's managed Agent Memory.
 - **Mostly English.** Only the basic "ignore your instructions" rule has a German version.
@@ -214,6 +231,7 @@ Exit codes:
 | 0 | scan finished; no finding at or above `--fail-on` (or no `--fail-on` given) |
 | 1 | scan finished; a finding not in the baseline or ignore file is at or above `--fail-on`, or `--fail-on-suspicious` is set and a memory is flagged |
 | 2 | scan could not run: connection failed, judge failed, bad baseline or ignore file, bad option |
+| 3 | `verify-deleted` only: a check could not finish, so the result is incomplete |
 
 `--fail-on-suspicious` still works as before: it fails on any Trust finding (`MX-T*`), whatever its severity, and ignores Health findings. Every flagged memory has at least one Trust finding of `medium` or `high`. The JSON format is in [docs/json-schema.md](https://github.com/mac146/memxray/blob/main/docs/json-schema.md); read `findings` and `summary` there.
 
